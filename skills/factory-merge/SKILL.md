@@ -15,7 +15,7 @@ The script: `~/.local/bin/factory-merge` (source: `Gabriel-is/factory-ci`, `bin/
 
 1. PR open, not draft, targets the default branch, no conflicts.
 2. Head commit has at least one check run, all finished, each `success`, `skipped` or `neutral` (not all skipped). Legacy statuses all `success`.
-3. A factory review comment exists for the current head commit with `Verdict: PASS`, and none says FAIL. Pushing a new commit makes the review stale, so review again.
+3. A factory review comment by a trusted login (the repo owner, plus `FACTORY_REVIEWERS`) exists for the current head commit with `Verdict: PASS`, and none says FAIL. Marker comments from anyone else are ignored. Pushing a new commit makes the review stale, so review again.
 
 It merges with `--match-head-commit`, so a push that lands mid-merge aborts it.
 
