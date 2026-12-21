@@ -1,0 +1,55 @@
+# Reusable Rust CI: fmt, clippy, test.
+# Call from a repo's .github/workflows/ci.yml with `uses: Gabriel-is/factory-ci/.github/workflows/rust.yml@v1`.
+name: rust
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'Runner as JSON: "ubuntu-latest" (hosted) or ["self-hosted","macOS","ARM64"]. Never self-hosted on a public repo.'
+        type: string
+        default: '"ubuntu-latest"'
+      working-directory:
+        description: Directory holding Cargo.toml.
+        type: string
+        default: "."
+      toolchain:
+        type: string
+        default: stable
+      fmt:
+        description: Run `cargo fmt --check`.
+        type: boolean
+        default: true
+      clippy-args:
+        description: Lint flags passed after `--` to cargo clippy.
+        type: string
+        default: "-D warnings"
+      test-args:
+        description: Extra args for cargo test (e.g. --workspace).
+        type: string
+        default: ""
+
+jobs:
+  rust:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ inputs.toolchain }}
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ inputs.working-directory }}
+      - name: fmt
+        if: inputs.fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --all-targets --locked -- ${{ inputs.clippy-args }}
+      - name: test
+        run: cargo test --locked ${{ inputs.test-args }}

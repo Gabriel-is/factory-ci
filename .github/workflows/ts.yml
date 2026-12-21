@@ -1,0 +1,74 @@
+# Reusable TypeScript/JavaScript CI: install, typecheck, test, optional e2e.
+# runtime: node (npm) or deno.
+name: ts
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'Runner as JSON: "ubuntu-latest" (hosted) or ["self-hosted","macOS","ARM64"]. Never self-hosted on a public repo.'
+        type: string
+        default: '"ubuntu-latest"'
+      working-directory:
+        type: string
+        default: "."
+      runtime:
+        description: node or deno
+        type: string
+        default: node
+      node-version:
+        type: string
+        default: "22"
+      deno-version:
+        type: string
+        default: "v2.x"
+      install-command:
+        description: Defaults to `npm ci` for node, nothing for deno.
+        type: string
+        default: ""
+      typecheck-command:
+        description: Optional, e.g. "npx tsc --noEmit" or "deno check index.ts".
+        type: string
+        default: ""
+      test-command:
+        description: Defaults to `npm test` for node, `deno test --allow-all` for deno.
+        type: string
+        default: ""
+      e2e-command:
+        description: Optional end-to-end command (e.g. "npx playwright test").
+        type: string
+        default: ""
+
+jobs:
+  ts:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - uses: actions/checkout@v4
+      - if: inputs.runtime == 'node'
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ inputs.node-version }}
+      - if: inputs.runtime == 'deno'
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ inputs.deno-version }}
+      - name: install
+        run: |
+          if [ -n "${{ inputs.install-command }}" ]; then ${{ inputs.install-command }}
+          elif [ "${{ inputs.runtime }}" = node ]; then npm ci
+          fi
+      - name: typecheck
+        if: inputs.typecheck-command != ''
+        run: ${{ inputs.typecheck-command }}
+      - name: test
+        run: |
+          if [ -n "${{ inputs.test-command }}" ]; then ${{ inputs.test-command }}
+          elif [ "${{ inputs.runtime }}" = node ]; then npm test
+          else deno test --allow-all
+          fi
+      - name: e2e
+        if: inputs.e2e-command != ''
+        run: ${{ inputs.e2e-command }}

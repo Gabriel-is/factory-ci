@@ -1,0 +1,57 @@
+# Reusable Python CI: ruff, then pytest, via uv.
+name: python
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'Runner as JSON: "ubuntu-latest" (hosted) or ["self-hosted","macOS","ARM64"]. Never self-hosted on a public repo.'
+        type: string
+        default: '"ubuntu-latest"'
+      working-directory:
+        type: string
+        default: "."
+      python-version:
+        type: string
+        default: "3.12"
+      sync-args:
+        description: Args for `uv sync` (e.g. "--extra dev"). Default installs the dev dependency group.
+        type: string
+        default: ""
+      ruff-version:
+        type: string
+        default: "0.17.8"
+      ruff-select:
+        description: Ruff rule selection. Default is errors only (syntax, undefined names); tighten per repo.
+        type: string
+        default: "E9,F63,F7,F82"
+      extra-command:
+        description: Optional command run after lint, before tests (e.g. "make p0").
+        type: string
+        default: ""
+      test-command:
+        type: string
+        default: "uv run --no-sync pytest -q"
+
+jobs:
+  python:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    env:
+      UV_PYTHON: ${{ inputs.python-version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ inputs.python-version }}
+      - name: ruff
+        run: uvx ruff@${{ inputs.ruff-version }} check --select "${{ inputs.ruff-select }}" .
+      - name: install
+        run: uv sync ${{ inputs.sync-args }}
+      - name: extra
+        if: inputs.extra-command != ''
+        run: ${{ inputs.extra-command }}
+      - name: test
+        run: ${{ inputs.test-command }}
