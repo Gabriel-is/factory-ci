@@ -120,11 +120,15 @@ def evaluate(repo, pr):
         if login.lower() not in trusted:
             notes.append(f"ignored factory-review marker from untrusted author '{login}'")
             continue
+        # Only the header written by `factory-merge review` counts: the FIRST Verdict and
+        # Reviewed-SHA lines. Reviewer notes follow the header and may quote such lines.
         fields = {}
         for line in body.splitlines():
             if ":" in line and line.split(":", 1)[0].strip() in ("Reviewed-SHA", "Verdict"):
                 k, v = line.split(":", 1)
-                fields[k.strip()] = v.strip().strip("`")
+                fields.setdefault(k.strip(), v.strip().strip("`"))
+            if len(fields) == 2:
+                break
         if fields.get("Reviewed-SHA") == sha:
             reviews.append((c["id"], fields.get("Verdict", "").upper()))
     if not reviews:
