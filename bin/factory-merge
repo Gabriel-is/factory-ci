@@ -8,7 +8,9 @@ It squash-merges a PR only when ALL of these hold:
   2. The head commit has at least one check run, every check run has finished, and each
      one concluded success, skipped or neutral (no failure, cancel, timeout, or pending).
      Legacy commit statuses, if any, must all be success.
-  3. The PR carries a factory review comment for the CURRENT head commit with verdict PASS.
+  3. The PR carries a factory review comment for the CURRENT head commit with verdict PASS,
+     written by a trusted login (the repo owner, plus FACTORY_REVIEWERS=login1,login2).
+     Marker comments from anyone else are ignored.
      The comment is posted by `factory-merge review` after a fresh-context reviewer
      (a separate subagent that saw only the diff) passed it. A new push makes the
      review stale. A FAIL verdict on the head commit blocks the merge.
@@ -21,6 +23,7 @@ Usage:
 Exit codes: 0 ok, 1 refused (gate not met), 2 usage or API error.
 """
 import json
+import os
 import subprocess
 import sys
 
@@ -43,6 +46,17 @@ def gh_json(*args):
 def paged(path):
     out = gh("api", "--paginate", "--slurp", path)
     return json.loads(out)
+
+
+def trusted_reviewers(repo):
+    """Logins whose factory-review comments count: the repo owner plus FACTORY_REVIEWERS.
+
+    Anyone can comment on a public PR, so a marker comment from anyone else is ignored
+    (it can neither pass nor block a merge).
+    """
+    owner = repo.split("/", 1)[0]
+    extra = [x.strip() for x in os.environ.get("FACTORY_REVIEWERS", "").split(",") if x.strip()]
+    return {x.lower() for x in [owner, *extra]}
 
 
 def pr_info(repo, pr):
@@ -96,10 +110,15 @@ def evaluate(repo, pr):
 
     # 3. fresh-context review comment for this head commit
     comments = [c for p in paged(f"repos/{repo}/issues/{pr}/comments?per_page=100") for c in p]
+    trusted = trusted_reviewers(repo)
     reviews = []
     for c in comments:
         body = c.get("body") or ""
         if MARKER not in body:
+            continue
+        login = (c.get("user") or {}).get("login", "")
+        if login.lower() not in trusted:
+            notes.append(f"ignored factory-review marker from untrusted author '{login}'")
             continue
         fields = {}
         for line in body.splitlines():
