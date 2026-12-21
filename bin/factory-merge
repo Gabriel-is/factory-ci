@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""factory-merge: the dark-factory merge gate.
+
+GitHub Free cannot enforce branch protection on private repos, so this script is the gate.
+It squash-merges a PR only when ALL of these hold:
+
+  1. The PR is open, not a draft, targets the default branch, and has no merge conflict.
+  2. The head commit has at least one check run, every check run has finished, and each
+     one concluded success, skipped or neutral (no failure, cancel, timeout, or pending).
+     Legacy commit statuses, if any, must all be success.
+  3. The PR carries a factory review comment for the CURRENT head commit with verdict PASS.
+     The comment is posted by `factory-merge review` after a fresh-context reviewer
+     (a separate subagent that saw only the diff) passed it. A new push makes the
+     review stale. A FAIL verdict on the head commit blocks the merge.
+
+Usage:
+  factory-merge check  <owner/repo> <pr>                 # report only, exit 0 if mergeable
+  factory-merge merge  <owner/repo> <pr>                 # check, then squash-merge
+  factory-merge review <owner/repo> <pr> PASS|FAIL <notes-file|->   # post the review comment
+
+Exit codes: 0 ok, 1 refused (gate not met), 2 usage or API error.
+"""
+import json
+import subprocess
+import sys
+
+MARKER = "<!-- factory-review -->"
+OK_CONCLUSIONS = {"success", "skipped", "neutral"}
+
+
+def gh(*args, input=None):
+    r = subprocess.run(["gh", *args], capture_output=True, text=True, input=input)
+    if r.returncode != 0:
+        sys.stderr.write(f"gh {' '.join(args)} failed:\n{r.stderr}")
+        sys.exit(2)
+    return r.stdout
+
+
+def gh_json(*args):
+    return json.loads(gh(*args) or "null")
+
+
+def paged(path):
+    out = gh("api", "--paginate", "--slurp", path)
+    return json.loads(out)
+
+
+def pr_info(repo, pr):
+    return gh_json("pr", "view", str(pr), "-R", repo, "--json",
+                   "state,isDraft,mergeable,headRefOid,baseRefName,title,url")
+
+
+def evaluate(repo, pr):
+    """Return (ok, sha, reasons, notes)."""
+    reasons, notes = [], []
+    info = pr_info(repo, pr)
+    sha = info["headRefOid"]
+    default = gh_json("repo", "view", repo, "--json", "defaultBranchRef")["defaultBranchRef"]["name"]
+
+    if info["state"] != "OPEN":
+        reasons.append(f"PR is {info['state']}, not OPEN")
+    if info["isDraft"]:
+        reasons.append("PR is a draft")
+    if info["baseRefName"] != default:
+        reasons.append(f"base is {info['baseRefName']}, not the default branch {default}")
+    if info["mergeable"] == "CONFLICTING":
+        reasons.append("PR has merge conflicts")
+    elif info["mergeable"] != "MERGEABLE":
+        reasons.append(f"mergeability is {info['mergeable']} (GitHub still computing? retry)")
+
+    # 2. checks on the head commit
+    pages = paged(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")
+    runs = [r for p in pages for r in p.get("check_runs", [])]
+    # keep only the latest run per check name (re-runs supersede older attempts)
+    latest = {}
+    for r in runs:
+        k = r["name"]
+        if k not in latest or r["id"] > latest[k]["id"]:
+            latest[k] = r
+    if not latest:
+        reasons.append("no check runs on the head commit (CI did not run)")
+    for name, r in sorted(latest.items()):
+        if r["status"] != "completed":
+            reasons.append(f"check '{name}' is {r['status']}")
+        elif r["conclusion"] not in OK_CONCLUSIONS:
+            reasons.append(f"check '{name}' concluded {r['conclusion']}")
+        else:
+            notes.append(f"check '{name}': {r['conclusion']}")
+    if latest and all(r.get("conclusion") == "skipped" for r in latest.values()):
+        reasons.append("every check was skipped; nothing actually ran")
+
+    status = gh_json("api", f"repos/{repo}/commits/{sha}/status")
+    for s in status.get("statuses", []):
+        if s["state"] != "success":
+            reasons.append(f"status '{s['context']}' is {s['state']}")
+
+    # 3. fresh-context review comment for this head commit
+    comments = [c for p in paged(f"repos/{repo}/issues/{pr}/comments?per_page=100") for c in p]
+    reviews = []
+    for c in comments:
+        body = c.get("body") or ""
+        if MARKER not in body:
+            continue
+        fields = {}
+        for line in body.splitlines():
+            if ":" in line and line.split(":", 1)[0].strip() in ("Reviewed-SHA", "Verdict"):
+                k, v = line.split(":", 1)
+                fields[k.strip()] = v.strip().strip("`")
+        if fields.get("Reviewed-SHA") == sha:
+            reviews.append((c["id"], fields.get("Verdict", "").upper()))
+    if not reviews:
+        reasons.append(f"no factory review comment for head commit {sha[:12]}")
+    else:
+        verdicts = [v for _, v in sorted(reviews)]
+        if "FAIL" in verdicts:
+            reasons.append("a factory review for the head commit says FAIL")
+        elif verdicts[-1] != "PASS":
+            reasons.append(f"latest factory review verdict is '{verdicts[-1]}', not PASS")
+        else:
+            notes.append("factory review: PASS for head commit")
+
+    return (not reasons), sha, reasons, notes, info
+
+
+def cmd_check(repo, pr, do_merge):
+    ok, sha, reasons, notes, info = evaluate(repo, pr)
+    print(f"{info['url']}  head {sha[:12]}  {info['title']}")
+    for n in notes:
+        print(f"  ok   {n}")
+    for r in reasons:
+        print(f"  NO   {r}")
+    if not ok:
+        print("REFUSED: gate not met.")
+        return 1
+    if not do_merge:
+        print("GATE OK (check only).")
+        return 0
+    gh("pr", "merge", str(pr), "-R", repo, "--squash", "--delete-branch",
+       "--match-head-commit", sha)
+    print(f"MERGED {info['url']} (squash, head {sha[:12]})")
+    return 0
+
+
+def cmd_review(repo, pr, verdict, notes_path):
+    verdict = verdict.upper()
+    if verdict not in ("PASS", "FAIL"):
+        print("verdict must be PASS or FAIL", file=sys.stderr)
+        return 2
+    notes = sys.stdin.read() if notes_path == "-" else open(notes_path).read()
+    sha = pr_info(repo, pr)["headRefOid"]
+    body = (f"{MARKER}\n### Factory review (fresh-context AI reviewer, one round)\n\n"
+            f"Verdict: {verdict}\nReviewed-SHA: {sha}\n\n{notes.strip()}\n")
+    gh("pr", "comment", str(pr), "-R", repo, "--body-file", "-", input=body)
+    print(f"posted {verdict} review for {repo}#{pr} at {sha[:12]}")
+    return 0
+
+
+def main(argv):
+    if len(argv) < 3:
+        print(__doc__)
+        return 2
+    cmd, repo, pr = argv[0], argv[1], argv[2]
+    if "/" not in repo or not pr.isdigit():
+        print("usage: factory-merge check|merge|review <owner/repo> <pr> ...", file=sys.stderr)
+        return 2
+    if cmd == "check":
+        return cmd_check(repo, pr, False)
+    if cmd == "merge":
+        return cmd_check(repo, pr, True)
+    if cmd == "review" and len(argv) == 5:
+        return cmd_review(repo, pr, argv[3], argv[4])
+    print(__doc__)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

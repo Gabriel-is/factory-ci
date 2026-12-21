@@ -56,17 +56,23 @@ jobs:
         with:
           deno-version: ${{ inputs.deno-version }}
       - name: install
+        env:
+          CMD: ${{ inputs.install-command }}
+          RUNTIME: ${{ inputs.runtime }}
         run: |
-          if [ -n "${{ inputs.install-command }}" ]; then ${{ inputs.install-command }}
-          elif [ "${{ inputs.runtime }}" = node ]; then npm ci
+          if [ -n "$CMD" ]; then eval "$CMD"
+          elif [ "$RUNTIME" = node ]; then npm ci
           fi
       - name: typecheck
         if: inputs.typecheck-command != ''
         run: ${{ inputs.typecheck-command }}
       - name: test
+        env:
+          CMD: ${{ inputs.test-command }}
+          RUNTIME: ${{ inputs.runtime }}
         run: |
-          if [ -n "${{ inputs.test-command }}" ]; then ${{ inputs.test-command }}
-          elif [ "${{ inputs.runtime }}" = node ]; then npm test
+          if [ -n "$CMD" ]; then eval "$CMD"
+          elif [ "$RUNTIME" = node ]; then npm test
           else deno test --allow-all
           fi
       - name: e2e
