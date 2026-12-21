@@ -5,6 +5,10 @@ name: swift
 on:
   workflow_call:
     inputs:
+      timeout-minutes:
+        description: Job timeout, so a hang can't hold a self-hosted runner for 6 hours.
+        type: number
+        default: 30
       runs-on:
         description: 'Runner as JSON: "macos-latest" (hosted) or ["self-hosted","macOS","ARM64"]. Never self-hosted on a public repo.'
         type: string
@@ -31,6 +35,9 @@ on:
 jobs:
   swift:
     runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -38,22 +45,28 @@ jobs:
       - uses: actions/checkout@v4
       - name: setup
         if: inputs.pre-command != ''
-        run: ${{ inputs.pre-command }}
+        env:
+          CMD: ${{ inputs.pre-command }}
+        run: eval "$CMD"
       - name: test
+        env:
+          PROJECT: ${{ inputs.project }}
+          SCHEME: ${{ inputs.scheme }}
+          DEST: ${{ inputs.destination }}
         run: |
           set -o pipefail
-          if [ -z "${{ inputs.project }}" ]; then
+          if [ -z "$PROJECT" ]; then
             swift test
             exit 0
           fi
-          dest="${{ inputs.destination }}"
+          dest="$DEST"
           if [ -z "$dest" ]; then
             id=$(xcrun simctl list devices available -j | python3 -c 'import json,sys; d=json.load(sys.stdin)["devices"]; print(next(x["udid"] for k,v in d.items() if "iOS" in k for x in v if x["name"].startswith("iPhone")))')
             dest="id=$id"
           fi
           xcodebuild test \
-            -project "${{ inputs.project }}" \
-            -scheme "${{ inputs.scheme }}" \
+            -project "$PROJECT" \
+            -scheme "$SCHEME" \
             -destination "$dest" \
             -derivedDataPath "$RUNNER_TEMP/dd" \
             CODE_SIGNING_ALLOWED=NO

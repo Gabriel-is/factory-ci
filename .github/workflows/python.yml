@@ -4,6 +4,10 @@ name: python
 on:
   workflow_call:
     inputs:
+      timeout-minutes:
+        description: Job timeout, so a hang can't hold a self-hosted runner for 6 hours.
+        type: number
+        default: 30
       runs-on:
         description: 'Runner as JSON: "ubuntu-latest" (hosted) or ["self-hosted","macOS","ARM64"]. Never self-hosted on a public repo.'
         type: string
@@ -36,6 +40,9 @@ on:
 jobs:
   python:
     runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -47,11 +54,20 @@ jobs:
         with:
           python-version: ${{ inputs.python-version }}
       - name: ruff
-        run: uvx ruff@${{ inputs.ruff-version }} check --select "${{ inputs.ruff-select }}" .
+        env:
+          RUFF_VERSION: ${{ inputs.ruff-version }}
+          RUFF_SELECT: ${{ inputs.ruff-select }}
+        run: uvx "ruff@$RUFF_VERSION" check --select "$RUFF_SELECT" .
       - name: install
-        run: uv sync ${{ inputs.sync-args }}
+        env:
+          ARGS: ${{ inputs.sync-args }}
+        run: eval "uv sync $ARGS"
       - name: extra
         if: inputs.extra-command != ''
-        run: ${{ inputs.extra-command }}
+        env:
+          CMD: ${{ inputs.extra-command }}
+        run: eval "$CMD"
       - name: test
-        run: ${{ inputs.test-command }}
+        env:
+          CMD: ${{ inputs.test-command }}
+        run: eval "$CMD"

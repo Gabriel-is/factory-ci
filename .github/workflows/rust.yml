@@ -5,6 +5,10 @@ name: rust
 on:
   workflow_call:
     inputs:
+      timeout-minutes:
+        description: Job timeout, so a hang can't hold a self-hosted runner for 6 hours.
+        type: number
+        default: 30
       runs-on:
         description: 'Runner as JSON: "ubuntu-latest" (hosted) or ["self-hosted","macOS","ARM64"]. Never self-hosted on a public repo.'
         type: string
@@ -32,6 +36,9 @@ on:
 jobs:
   rust:
     runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
     defaults:
       run:
         working-directory: ${{ inputs.working-directory }}
@@ -50,6 +57,10 @@ jobs:
         if: inputs.fmt
         run: cargo fmt --all -- --check
       - name: clippy
-        run: cargo clippy --all-targets --locked -- ${{ inputs.clippy-args }}
+        env:
+          ARGS: ${{ inputs.clippy-args }}
+        run: eval "cargo clippy --all-targets --locked -- $ARGS"
       - name: test
-        run: cargo test --locked ${{ inputs.test-args }}
+        env:
+          ARGS: ${{ inputs.test-args }}
+        run: eval "cargo test --locked $ARGS"
