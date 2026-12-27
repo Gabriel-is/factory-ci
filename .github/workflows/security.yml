@@ -81,19 +81,29 @@ jobs:
       PUSH_BEFORE: ${{ github.event.before }}
       PUSH_AFTER: ${{ github.sha }}
     steps:
+      - name: refuse self-hosted on a public repo
+        env:
+          REPO_PRIVATE: ${{ github.event.repository.private }}
+          REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] || exit 0
+          if [ -z "$REPO_PRIVATE" ]; then  # schedule events carry no repository payload
+            REPO_PRIVATE=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO" | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["private"]).lower())' || echo unknown)
+          fi
+          if [ "$REPO_PRIVATE" != true ]; then
+            echo "::error::Self-hosted runner on a repo that isn't confirmed private ($REPO_PRIVATE): refusing to run. Public repos use hosted runners."; exit 1
+          fi
+
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
           persist-credentials: false
 
       - name: setup
-        env:
-          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           set -euo pipefail
-          if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$REPO_PRIVATE" = false ]; then
-            echo "::error::Public repo on a self-hosted runner: refusing to run. Use a hosted runner."; exit 1
-          fi
           R="$RUNNER_TEMP/aegis"; rm -rf "$R"; mkdir -p "$R/bin"
           echo "AEGIS=$R" >> "$GITHUB_ENV"
           echo "$R/bin" >> "$GITHUB_PATH"
@@ -123,24 +133,34 @@ jobs:
 
           # Pick the mode and the base commit to diff against.
           ZERO=0000000000000000000000000000000000000000
-          MODE="full"; BASE=""; HEAD="$(git rev-parse HEAD)"
+          MODE="full"; BASE=""; GL_BASE=""; HEAD="$(git rev-parse HEAD)"
           if [ "$EVENT" = pull_request ] && [ -n "$PR_BASE" ]; then
-            MODE="pr"; HEAD="$PR_HEAD"; BASE="$(git merge-base "$PR_BASE" "$PR_HEAD" || echo "$PR_BASE")"
+            # Secrets: the PR's own commits (from the branch point). osv/semgrep: the checked-out
+            # merge commit against the current base tip, so later main changes don't count as new.
+            MODE="pr"; HEAD="$PR_HEAD"; BASE="$PR_BASE"; GL_BASE="$(git merge-base "$PR_BASE" "$PR_HEAD" || echo "$PR_BASE")"
+            # Scanner allowlists come from the base branch, not the PR, so a PR can't silence
+            # its own findings. Changes to them take effect after merge (and the AI review sees them).
+            for f in .gitleaks.toml .gitleaksignore .semgrepignore osv-scanner.toml; do
+              if ! git diff --quiet "$PR_BASE" HEAD -- "$f" 2>/dev/null; then
+                echo "::notice::This PR changes $f; scanning with the base branch's version."
+                if git cat-file -e "$PR_BASE:$f" 2>/dev/null; then git show "$PR_BASE:$f" > "$f"; else rm -f "$f"; fi
+              fi
+            done
           elif [ "$EVENT" = push ]; then
             MODE="push"; HEAD="$PUSH_AFTER"
             if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$ZERO" ] && git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
-              BASE="$PUSH_BEFORE"
+              BASE="$PUSH_BEFORE"; GL_BASE="$PUSH_BEFORE"
             fi
           fi
           echo "MODE=$MODE"; echo "BASE=$BASE"; echo "HEAD=$HEAD"
-          { echo "AEGIS_MODE=$MODE"; echo "AEGIS_BASE=$BASE"; echo "AEGIS_HEAD=$HEAD"; } >> "$GITHUB_ENV"
+          { echo "AEGIS_MODE=$MODE"; echo "AEGIS_BASE=$BASE"; echo "AEGIS_GL_BASE=$GL_BASE"; echo "AEGIS_HEAD=$HEAD"; } >> "$GITHUB_ENV"
 
       - name: gitleaks (secrets)
         run: |
           set +e -uo pipefail
           case "$AEGIS_MODE" in
             full) OPTS="--all" ;;
-            *) if [ -n "$AEGIS_BASE" ]; then OPTS="$AEGIS_BASE..$AEGIS_HEAD"; else OPTS="-1 $AEGIS_HEAD"; fi ;;
+            *) if [ -n "$AEGIS_GL_BASE" ]; then OPTS="$AEGIS_GL_BASE..$AEGIS_HEAD"; else OPTS="-1 $AEGIS_HEAD"; fi ;;
           esac
           gitleaks git --log-opts="$OPTS" --redact --no-banner --exit-code 0 \
             --report-format json --report-path "$AEGIS/gitleaks.json" .
@@ -229,6 +249,7 @@ jobs:
         run: |
           set +e -uo pipefail
           args=(scan --metrics=off --severity ERROR --json --output "$AEGIS/semgrep.json" --timeout 30 --max-target-bytes 1000000 --quiet)
+          set -f  # keep globs in EXCLUDES / CONFIGS for semgrep, not the shell
           for c in $CONFIGS; do args+=(--config "$c"); done
           for e in $EXCLUDES; do args+=(--exclude "$e"); done
           [ -n "$AEGIS_BASE" ] && args+=(--baseline-commit "$AEGIS_BASE")
