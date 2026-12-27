@@ -124,7 +124,7 @@ jobs:
 
       - name: gitleaks (secrets)
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           case "$AEGIS_MODE" in
             full) OPTS="--all" ;;
             *) if [ -n "$AEGIS_BASE" ]; then OPTS="$AEGIS_BASE..$AEGIS_HEAD"; else OPTS="-1 $AEGIS_HEAD"; fi ;;
@@ -138,7 +138,7 @@ jobs:
         env:
           CVSS: ${{ inputs.osv-fail-cvss }}
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           scan() { # dir out
             osv-scanner scan source -r --format json --output-file "$2" "$1" >/dev/null 2>"$2.log"
             rc=$?
@@ -163,7 +163,7 @@ jobs:
       - name: cargo-audit (report)
         if: inputs.cargo-audit
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           : > "$AEGIS/cargo-audit.txt"
           find . -name Cargo.lock -not -path '*/target/*' -not -path './.git/*' | while read -r lock; do
             out="$AEGIS/cargo-audit-$(echo "$lock" | tr '/.' '__').json"
@@ -182,7 +182,7 @@ jobs:
       - name: npm audit (report)
         if: inputs.npm-audit
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           : > "$AEGIS/npm-audit.txt"
           command -v npm >/dev/null || { echo "npm not on this runner; skipped" | tee "$AEGIS/npm-audit.txt"; exit 0; }
           find . -name package-lock.json -not -path '*/node_modules/*' -not -path './.git/*' | while read -r lock; do
@@ -211,7 +211,7 @@ jobs:
           UV_CACHE_DIR: ${{ runner.temp }}/aegis-uv
           UV_TOOL_DIR: ${{ runner.temp }}/aegis-uv-tools
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           args=(scan --metrics=off --severity ERROR --json --output "$AEGIS/semgrep.json" --timeout 30 --max-target-bytes 1000000 --quiet)
           for c in $CONFIGS; do args+=(--config "$c"); done
           for e in $EXCLUDES; do args+=(--exclude "$e"); done
