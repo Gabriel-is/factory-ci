@@ -12,3 +12,8 @@ permissions:
 jobs:
   security:
     uses: ./.github/workflows/security.yml
+  security-macos:
+    # Exercises the darwin_arm64 binaries and shasum path used on the self-hosted Mini.
+    uses: ./.github/workflows/security.yml
+    with:
+      runs-on: '"macos-latest"'
