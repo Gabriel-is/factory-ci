@@ -8,6 +8,7 @@ Reusable GitHub Actions workflows for the "dark factory": every change runs the 
 | `python.yml` | `ruff check`, optional extra command, `pytest` (via uv) |
 | `ts.yml` | install, optional typecheck, test, optional e2e (node or deno) |
 | `swift.yml` | `xcodebuild test` on an iOS simulator, or `swift test` |
+| `security.yml` | gitleaks (secrets), osv-scanner (Cargo/npm/pip/Go deps), cargo-audit + npm audit (reports), semgrep `p/default` |
 
 ## Use
 
@@ -33,6 +34,33 @@ jobs:
 See each workflow's `inputs:` block for the knobs. Every reusable-workflow job has `timeout-minutes` (default 30) and a read-only token.
 
 **Command inputs are shell.** `test-command`, `extra-command`, `e2e-command`, `pre-command`, `sync-args`, `clippy-args` and the like are run with `eval`. Only ever pass constants from your own `ci.yml`, never event data such as PR titles or branch names.
+
+## Security scan (`security.yml`)
+
+Add `.github/workflows/security.yml` to a repo:
+
+```yaml
+name: security
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  security:
+    uses: Gabriel-is/factory-ci/.github/workflows/security.yml@v1
+    with:
+      runs-on: '"ubuntu-latest"'   # private repos: '["self-hosted","macOS","ARM64","mini"]'
+```
+
+- **PRs and pushes** scan only what changed and fail on: any secret in the new commits, any *new* dependency vulnerability with CVSS >= 9.0 that the base didn't have, and any *new* semgrep ERROR finding. Old findings don't block unrelated PRs.
+- **Nightly / manual** runs scan everything (all history for secrets) and report only: the job summary and a `security-report` artifact (locations and counts, never secret values). The Aegis security role reads them.
+- Tools are pinned binaries verified by SHA-256, downloaded into the runner's temp dir and deleted after the run, so nothing accumulates on the self-hosted Mini.
+- False positives: `.gitleaksignore` (finding fingerprint), `# nosemgrep: <rule-id>` with a reason, or `osv-scanner.toml` `[[IgnoredVulns]]` with a reason and `ignoreUntil`.
 
 ## The merge gate (`factory-merge`)
 

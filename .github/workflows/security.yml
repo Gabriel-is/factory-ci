@@ -1,0 +1,304 @@
+# Reusable security scan: secrets (gitleaks), vulnerable dependencies (osv-scanner,
+# plus cargo-audit and npm audit as reports), and code patterns (semgrep).
+# Call from a repo's .github/workflows/security.yml with
+# `uses: Gabriel-is/factory-ci/.github/workflows/security.yml@v1`.
+#
+# Modes (picked from the event):
+# - pull_request: scans only what the PR adds. Fails on any secret in the PR's
+#   commits, any NEW critical dependency vulnerability (CVSS >= osv-fail-cvss) that
+#   the base branch didn't have, and any NEW semgrep ERROR finding.
+# - push: same, against the commit before the push.
+# - schedule / workflow_dispatch: full scan (all history for secrets, every
+#   lockfile, all code). Reports only, unless fail-full is true. The job summary
+#   and the `security-report` artifact (counts and locations, never secret values)
+#   are what the Aegis security role reads each morning.
+name: security
+
+on:
+  workflow_call:
+    inputs:
+      runs-on:
+        description: 'Runner as JSON: "ubuntu-latest" (hosted) or ["self-hosted","macOS","ARM64","mini"]. Never self-hosted on a public repo.'
+        type: string
+        default: '"ubuntu-latest"'
+      timeout-minutes:
+        type: number
+        default: 30
+      fail-on-critical:
+        description: Fail PR and push runs on critical findings (secrets, new critical CVEs, new semgrep ERRORs).
+        type: boolean
+        default: true
+      fail-full:
+        description: Also fail scheduled/manual full scans on critical findings.
+        type: boolean
+        default: false
+      osv-fail-cvss:
+        description: CVSS score at or above which a dependency vulnerability is critical.
+        type: string
+        default: "9.0"
+      semgrep:
+        type: boolean
+        default: true
+      semgrep-config:
+        description: Semgrep rule packs (space separated). Free registry packs only.
+        type: string
+        default: "p/default"
+      semgrep-exclude:
+        description: Extra paths/globs for semgrep to skip (space separated).
+        type: string
+        default: ""
+      cargo-audit:
+        description: Report cargo-audit results for each Cargo.lock (report only; osv-scanner is the gate).
+        type: boolean
+        default: true
+      npm-audit:
+        description: Report npm audit results for each package-lock.json (report only; osv-scanner is the gate).
+        type: boolean
+        default: true
+
+jobs:
+  security:
+    runs-on: ${{ fromJSON(inputs.runs-on) }}
+    timeout-minutes: ${{ inputs.timeout-minutes }}
+    permissions:
+      contents: read
+    env:
+      GITLEAKS_VERSION: "8.30.1"
+      OSV_VERSION: "2.8.1"
+      CARGO_AUDIT_VERSION: "0.23.0"
+      SEMGREP_VERSION: "1.190.0"
+      EVENT: ${{ github.event_name }}
+      PR_BASE: ${{ github.event.pull_request.base.sha }}
+      PR_HEAD: ${{ github.event.pull_request.head.sha }}
+      PUSH_BEFORE: ${{ github.event.before }}
+      PUSH_AFTER: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: setup
+        run: |
+          set -euo pipefail
+          R="$RUNNER_TEMP/aegis"; rm -rf "$R"; mkdir -p "$R/bin"
+          echo "AEGIS=$R" >> "$GITHUB_ENV"
+          echo "$R/bin" >> "$GITHUB_PATH"
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64)
+              GL=linux_x64;  GL_SHA=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+              OSV=linux_amd64; OSV_SHA=57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f
+              CA=x86_64-unknown-linux-musl; CA_SHA=4f01c74ed84b2dffd0b1d37012a62cdf2a92c96e25bdf8eec7fcc0d4d3eb7811 ;;
+            Darwin-arm64)
+              GL=darwin_arm64; GL_SHA=b40ab0ae55c505963e365f271a8d3846efbc170aa17f2607f13df610a9aeb6a5
+              OSV=darwin_arm64; OSV_SHA=93c32a5854767fe0d99a5065ee082d9d9f62a20499b3dae2d0d7d21e62d84fe5
+              CA=aarch64-apple-darwin; CA_SHA=84101204e5b8013c9a8d7251766aebdef3e7fa1a3ef040cde44d65b48b8c4056 ;;
+            *) echo "unsupported runner $(uname -s)-$(uname -m)"; exit 1 ;;
+          esac
+          sha() { if command -v sha256sum >/dev/null; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+          get() { # url sha out
+            curl -fsSL --retry 3 -o "$3" "$1"
+            [ "$(sha "$3")" = "$2" ] || { echo "checksum mismatch for $1"; exit 1; }
+          }
+          get "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_${GL}.tar.gz" "$GL_SHA" "$R/gl.tgz"
+          tar -xzf "$R/gl.tgz" -C "$R/bin" gitleaks
+          get "https://github.com/google/osv-scanner/releases/download/v${OSV_VERSION}/osv-scanner_${OSV}" "$OSV_SHA" "$R/bin/osv-scanner"
+          chmod +x "$R/bin/osv-scanner"
+          get "https://github.com/rustsec/rustsec/releases/download/cargo-audit%2Fv${CARGO_AUDIT_VERSION}/cargo-audit-${CA}-v${CARGO_AUDIT_VERSION}.tgz" "$CA_SHA" "$R/ca.tgz"
+          tar -xzf "$R/ca.tgz" -C "$R"
+          mv "$R/cargo-audit-${CA}-v${CARGO_AUDIT_VERSION}/cargo-audit" "$R/bin/cargo-audit"
+
+          # Pick the mode and the base commit to diff against.
+          ZERO=0000000000000000000000000000000000000000
+          MODE="full"; BASE=""; HEAD="$(git rev-parse HEAD)"
+          if [ "$EVENT" = pull_request ] && [ -n "$PR_BASE" ]; then
+            MODE="pr"; HEAD="$PR_HEAD"; BASE="$(git merge-base "$PR_BASE" "$PR_HEAD" || echo "$PR_BASE")"
+          elif [ "$EVENT" = push ]; then
+            MODE="push"; HEAD="$PUSH_AFTER"
+            if [ -n "$PUSH_BEFORE" ] && [ "$PUSH_BEFORE" != "$ZERO" ] && git cat-file -e "$PUSH_BEFORE^{commit}" 2>/dev/null; then
+              BASE="$PUSH_BEFORE"
+            fi
+          fi
+          echo "MODE=$MODE"; echo "BASE=$BASE"; echo "HEAD=$HEAD"
+          { echo "AEGIS_MODE=$MODE"; echo "AEGIS_BASE=$BASE"; echo "AEGIS_HEAD=$HEAD"; } >> "$GITHUB_ENV"
+
+      - name: gitleaks (secrets)
+        run: |
+          set -uo pipefail
+          case "$AEGIS_MODE" in
+            full) OPTS="--all" ;;
+            *) if [ -n "$AEGIS_BASE" ]; then OPTS="$AEGIS_BASE..$AEGIS_HEAD"; else OPTS="-1 $AEGIS_HEAD"; fi ;;
+          esac
+          gitleaks git --log-opts="$OPTS" --redact --no-banner --exit-code 0 \
+            --report-format json --report-path "$AEGIS/gitleaks.json" .
+          rc=$?
+          [ $rc -eq 0 ] || { echo "gitleaks failed to run (exit $rc)"; echo "gitleaks-error" >> "$AEGIS/errors"; }
+
+      - name: osv-scanner (dependencies)
+        env:
+          CVSS: ${{ inputs.osv-fail-cvss }}
+        run: |
+          set -uo pipefail
+          scan() { # dir out
+            osv-scanner scan source -r --format json --output-file "$2" "$1" >/dev/null 2>"$2.log"
+            rc=$?
+            case $rc in 0|1) ;; 128) echo '{"results":[]}' > "$2" ;; *) echo "osv-scanner exit $rc"; tail -5 "$2.log"; echo "osv-error" >> "$AEGIS/errors"; echo '{"results":[]}' > "$2" ;; esac
+          }
+          scan . "$AEGIS/osv-head.json"
+          # Only scan the base when the head has criticals and there is a base to compare.
+          if [ -n "$AEGIS_BASE" ] && python3 - "$AEGIS/osv-head.json" "$CVSS" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1])); t = float(sys.argv[2])
+          def crit(g):
+              try: return float(g.get("max_severity") or 0) >= t
+              except ValueError: return False
+          sys.exit(0 if any(crit(g) for r in d.get("results", []) for p in r.get("packages", []) for g in p.get("groups", [])) else 1)
+          PY
+          then
+            git worktree add -q --detach "$AEGIS/base" "$AEGIS_BASE"
+            scan "$AEGIS/base" "$AEGIS/osv-base.json"
+            git worktree remove --force "$AEGIS/base"
+          fi
+
+      - name: cargo-audit (report)
+        if: inputs.cargo-audit
+        run: |
+          set -uo pipefail
+          : > "$AEGIS/cargo-audit.txt"
+          find . -name Cargo.lock -not -path '*/target/*' -not -path './.git/*' | while read -r lock; do
+            out="$AEGIS/cargo-audit-$(echo "$lock" | tr '/.' '__').json"
+            cargo-audit audit --db "$AEGIS/advisory-db" --file "$lock" --json > "$out" 2>/dev/null || true
+            python3 - "$lock" "$out" >> "$AEGIS/cargo-audit.txt" <<'PY'
+          import json, sys
+          try: d = json.load(open(sys.argv[2]))
+          except Exception: print(f"{sys.argv[1]}: cargo-audit could not run"); sys.exit()
+          v = d.get("vulnerabilities", {}).get("count", 0)
+          w = sum(len(x) for x in d.get("warnings", {}).values())
+          print(f"{sys.argv[1]}: {v} vulnerabilities, {w} warnings (unmaintained/yanked/unsound)")
+          PY
+          done
+          cat "$AEGIS/cargo-audit.txt"
+
+      - name: npm audit (report)
+        if: inputs.npm-audit
+        run: |
+          set -uo pipefail
+          : > "$AEGIS/npm-audit.txt"
+          command -v npm >/dev/null || { echo "npm not on this runner; skipped" | tee "$AEGIS/npm-audit.txt"; exit 0; }
+          find . -name package-lock.json -not -path '*/node_modules/*' -not -path './.git/*' | while read -r lock; do
+            d="$(dirname "$lock")"
+            ( cd "$d" && npm audit --package-lock-only --json 2>/dev/null ) > "$AEGIS/npm.json" || true
+            python3 - "$d" "$AEGIS/npm.json" >> "$AEGIS/npm-audit.txt" <<'PY'
+          import json, sys
+          try: m = json.load(open(sys.argv[2])).get("metadata", {}).get("vulnerabilities", {})
+          except Exception: print(f"{sys.argv[1]}: npm audit could not run"); sys.exit()
+          print(f"{sys.argv[1]}: " + ", ".join(f"{k} {m.get(k, 0)}" for k in ("critical", "high", "moderate", "low")))
+          PY
+          done
+          cat "$AEGIS/npm-audit.txt"
+
+      - uses: astral-sh/setup-uv@v6
+        if: inputs.semgrep
+        with:
+          enable-cache: false
+
+      - name: semgrep (code)
+        if: inputs.semgrep
+        env:
+          CONFIGS: ${{ inputs.semgrep-config }}
+          EXCLUDES: ${{ inputs.semgrep-exclude }}
+          SEMGREP_SEND_METRICS: "off"
+          UV_CACHE_DIR: ${{ runner.temp }}/aegis-uv
+          UV_TOOL_DIR: ${{ runner.temp }}/aegis-uv-tools
+        run: |
+          set -uo pipefail
+          args=(scan --metrics=off --severity ERROR --json --output "$AEGIS/semgrep.json" --timeout 30 --max-target-bytes 1000000 --quiet)
+          for c in $CONFIGS; do args+=(--config "$c"); done
+          for e in $EXCLUDES; do args+=(--exclude "$e"); done
+          [ -n "$AEGIS_BASE" ] && args+=(--baseline-commit "$AEGIS_BASE")
+          uvx --python 3.12 --from "semgrep==$SEMGREP_VERSION" semgrep "${args[@]}" .
+          rc=$?
+          [ -s "$AEGIS/semgrep.json" ] || { echo "semgrep failed to run (exit $rc)"; echo "semgrep-error" >> "$AEGIS/errors"; echo '{"results":[]}' > "$AEGIS/semgrep.json"; }
+          rm -rf "$UV_CACHE_DIR" "$UV_TOOL_DIR"
+
+      - name: verdict
+        if: always()
+        env:
+          FAIL_ON: ${{ inputs.fail-on-critical }}
+          FAIL_FULL: ${{ inputs.fail-full }}
+          CVSS: ${{ inputs.osv-fail-cvss }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, pathlib
+          A = pathlib.Path(os.environ["AEGIS"]); mode = os.environ["AEGIS_MODE"]; t = float(os.environ["CVSS"])
+          def load(n, default):
+              p = A / n
+              try: return json.loads(p.read_text()) if p.exists() and p.stat().st_size else default
+              except Exception: return default
+          # Secrets: locations only, never the value.
+          leaks = [{"rule": f.get("RuleID"), "file": f.get("File"), "line": f.get("StartLine"), "commit": (f.get("Commit") or "")[:12]}
+                   for f in load("gitleaks.json", [])]
+          def crits(d):
+              out = {}
+              for r in d.get("results", []):
+                  src = os.path.relpath(r.get("source", {}).get("path", "")).replace(os.path.relpath(str(A / "base")) + "/", "")
+                  for p in r.get("packages", []):
+                      pk = p.get("package", {})
+                      for g in p.get("groups", []):
+                          try: s = float(g.get("max_severity") or 0)
+                          except ValueError: s = 0
+                          if s >= t:
+                              key = (pk.get("ecosystem"), pk.get("name"), g["ids"][0])
+                              out[key] = {"ecosystem": key[0], "package": key[1], "version": pk.get("version"), "id": key[2], "cvss": s, "lockfile": src}
+              return out
+          def allvulns(d):
+              return sum(len(p.get("groups", [])) for r in d.get("results", []) for p in r.get("packages", []))
+          head = load("osv-head.json", {"results": []}); hc = crits(head)
+          base_p = A / "osv-base.json"
+          new = {k: v for k, v in hc.items() if k not in crits(load("osv-base.json", {"results": []}))} if base_p.exists() else ({} if os.environ.get("AEGIS_BASE") else hc)
+          sg = [{"rule": r.get("check_id"), "file": r.get("path"), "line": r.get("start", {}).get("line")} for r in load("semgrep.json", {"results": []}).get("results", [])]
+          errors = (A / "errors").read_text().split() if (A / "errors").exists() else []
+          report = {"repo": os.environ["REPO"], "mode": mode, "base": os.environ.get("AEGIS_BASE"), "head": os.environ.get("AEGIS_HEAD"),
+                    "secrets": leaks, "osv_vulns_total": allvulns(head), "osv_critical": list(hc.values()), "osv_new_critical": list(new.values()),
+                    "semgrep_errors": sg, "scanner_errors": errors}
+          for n in ("cargo-audit.txt", "npm-audit.txt"):
+              if (A / n).exists(): report[n.split(".")[0]] = (A / n).read_text().splitlines()
+          (A / "report").mkdir(exist_ok=True)
+          (A / "report" / "security-report.json").write_text(json.dumps(report, indent=1))
+          gating = mode in ("pr", "push")
+          blockers = []
+          if leaks: blockers.append(f"{len(leaks)} secret(s)")
+          if (new if gating else hc): blockers.append(f"{len(new if gating else hc)} {'new ' if gating else ''}critical dependency vuln(s)")
+          if sg: blockers.append(f"{len(sg)} {'new ' if gating and os.environ.get('AEGIS_BASE') else ''}semgrep ERROR finding(s)")
+          L = [f"## Security scan ({mode})", "", "| Check | Result |", "|---|---|",
+               f"| Secrets (gitleaks) | {len(leaks)} |",
+               f"| Dependency vulns (osv) | {allvulns(head)} total, {len(hc)} critical (CVSS >= {t}){f', {len(new)} new' if gating else ''} |",
+               f"| Code (semgrep ERROR) | {len(sg)} |",
+               f"| Scanner errors | {', '.join(errors) or 'none'} |", ""]
+          for l in leaks[:30]: L.append(f"- secret: `{l['rule']}` in `{l['file']}:{l['line']}` (commit {l['commit']})")
+          for v in list((new if gating else hc).values())[:30]: L.append(f"- critical: {v['ecosystem']} `{v['package']}` {v['version']} {v['id']} (CVSS {v['cvss']}) in `{v['lockfile']}`")
+          for s in sg[:30]: L.append(f"- semgrep: `{s['rule']}` at `{s['file']}:{s['line']}`")
+          for n in ("cargo-audit", "npm-audit"):
+              if report.get(n): L += ["", f"**{n}** (report only)", ""] + [f"- {x}" for x in report[n]]
+          L += ["", "False positive? Secrets: add the finding's fingerprint to `.gitleaksignore`. Semgrep: `# nosemgrep: <rule-id>` with a reason. Dependencies: upgrade, or `osv-scanner.toml` [[IgnoredVulns]] with a reason and expiry."]
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f: f.write("\n".join(L) + "\n")
+          print("\n".join(L))
+          should_fail = (gating and os.environ["FAIL_ON"] == "true") or (not gating and os.environ["FAIL_FULL"] == "true")
+          if errors and gating: print(f"::warning::scanner errors: {', '.join(errors)}")
+          if blockers and should_fail:
+              print(f"::error::Critical security findings: {'; '.join(blockers)}"); raise SystemExit(1)
+          if blockers: print(f"::warning::Security findings (report only in {mode} mode): {'; '.join(blockers)}")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: security-report
+          path: ${{ runner.temp }}/aegis/report/security-report.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: cleanup
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/aegis"
