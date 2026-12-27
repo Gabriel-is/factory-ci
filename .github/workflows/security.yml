@@ -12,6 +12,10 @@
 #   lockfile, all code). Reports only, unless fail-full is true. The job summary
 #   and the `security-report` artifact (counts and locations, never secret values)
 #   are what the Aegis security role reads each morning.
+# - Any other event (merge_group, pull_request_target) is treated as a full,
+#   report-only scan.
+# - Advisories with no CVSS score count as non-critical (osv-fail-cvss can't see
+#   them); the nightly report and Dependabot alerts still list them.
 name: security
 
 on:
@@ -26,6 +30,10 @@ on:
         default: 30
       fail-on-critical:
         description: Fail PR and push runs on critical findings (secrets, new critical CVEs, new semgrep ERRORs).
+        type: boolean
+        default: true
+      fail-on-scanner-error:
+        description: Fail PR and push runs when a scanner can't run (fail closed). Rerun after an outage.
         type: boolean
         default: true
       fail-full:
@@ -79,8 +87,13 @@ jobs:
           persist-credentials: false
 
       - name: setup
+        env:
+          REPO_PRIVATE: ${{ github.event.repository.private }}
         run: |
           set -euo pipefail
+          if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] && [ "$REPO_PRIVATE" = false ]; then
+            echo "::error::Public repo on a self-hosted runner: refusing to run. Use a hosted runner."; exit 1
+          fi
           R="$RUNNER_TEMP/aegis"; rm -rf "$R"; mkdir -p "$R/bin"
           echo "AEGIS=$R" >> "$GITHUB_ENV"
           echo "$R/bin" >> "$GITHUB_PATH"
@@ -155,7 +168,8 @@ jobs:
           sys.exit(0 if any(crit(g) for r in d.get("results", []) for p in r.get("packages", []) for g in p.get("groups", [])) else 1)
           PY
           then
-            git worktree add -q --detach "$AEGIS/base" "$AEGIS_BASE"
+            git worktree prune
+            git worktree add -q -f --detach "$AEGIS/base" "$AEGIS_BASE" || echo "osv-base-error" >> "$AEGIS/errors"
             scan "$AEGIS/base" "$AEGIS/osv-base.json"
             git worktree remove --force "$AEGIS/base"
           fi
@@ -201,6 +215,7 @@ jobs:
         if: inputs.semgrep
         with:
           enable-cache: false
+          version: "0.14.0"
 
       - name: semgrep (code)
         if: inputs.semgrep
@@ -210,6 +225,7 @@ jobs:
           SEMGREP_SEND_METRICS: "off"
           UV_CACHE_DIR: ${{ runner.temp }}/aegis-uv
           UV_TOOL_DIR: ${{ runner.temp }}/aegis-uv-tools
+          UV_PYTHON_INSTALL_DIR: ${{ runner.temp }}/aegis-uv-python
         run: |
           set +e -uo pipefail
           args=(scan --metrics=off --severity ERROR --json --output "$AEGIS/semgrep.json" --timeout 30 --max-target-bytes 1000000 --quiet)
@@ -219,13 +235,14 @@ jobs:
           uvx --python 3.12 --from "semgrep==$SEMGREP_VERSION" semgrep "${args[@]}" .
           rc=$?
           [ -s "$AEGIS/semgrep.json" ] || { echo "semgrep failed to run (exit $rc)"; echo "semgrep-error" >> "$AEGIS/errors"; echo '{"results":[]}' > "$AEGIS/semgrep.json"; }
-          rm -rf "$UV_CACHE_DIR" "$UV_TOOL_DIR"
+          rm -rf "$UV_CACHE_DIR" "$UV_TOOL_DIR" "$UV_PYTHON_INSTALL_DIR"
 
       - name: verdict
         if: always()
         env:
           FAIL_ON: ${{ inputs.fail-on-critical }}
           FAIL_FULL: ${{ inputs.fail-full }}
+          FAIL_SCANNER: ${{ inputs.fail-on-scanner-error }}
           CVSS: ${{ inputs.osv-fail-cvss }}
           REPO: ${{ github.repository }}
         run: |
@@ -285,7 +302,11 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f: f.write("\n".join(L) + "\n")
           print("\n".join(L))
           should_fail = (gating and os.environ["FAIL_ON"] == "true") or (not gating and os.environ["FAIL_FULL"] == "true")
-          if errors and gating: print(f"::warning::scanner errors: {', '.join(errors)}")
+          if errors and gating:
+              if os.environ["FAIL_SCANNER"] == "true" and should_fail:
+                  blockers.append(f"scanner(s) could not run: {', '.join(errors)} (fail closed; rerun the job)")
+              else:
+                  print(f"::warning::scanner errors: {', '.join(errors)}")
           if blockers and should_fail:
               print(f"::error::Critical security findings: {'; '.join(blockers)}"); raise SystemExit(1)
           if blockers: print(f"::warning::Security findings (report only in {mode} mode): {'; '.join(blockers)}")
