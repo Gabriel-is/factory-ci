@@ -90,7 +90,10 @@ jobs:
           set -euo pipefail
           [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ] || exit 0
           if [ -z "$REPO_PRIVATE" ]; then  # schedule events carry no repository payload
-            REPO_PRIVATE=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO" | python3 -c 'import json,sys; print(str(json.load(sys.stdin)["private"]).lower())' || echo unknown)
+            meta="$RUNNER_TEMP/aegis-repo.json"
+            curl -fsS -o "$meta" -H "Authorization: Bearer $GH_TOKEN" "https://api.github.com/repos/$REPO" || echo '{}' > "$meta"
+            REPO_PRIVATE=$(python3 -c 'import json,sys; print(str(json.load(open(sys.argv[1])).get("private", "unknown")).lower())' "$meta")
+            rm -f "$meta"
           fi
           if [ "$REPO_PRIVATE" != true ]; then
             echo "::error::Self-hosted runner on a repo that isn't confirmed private ($REPO_PRIVATE): refusing to run. Public repos use hosted runners."; exit 1
