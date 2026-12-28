@@ -1,0 +1,168 @@
+#!/usr/bin/env bash
+# factory-new-repo — create a repo that is born public-ready.
+#
+# Every new repo starts with, from commit 1:
+#   - the noreply git identity (no real name / hostname leak)
+#   - an AGPL-3.0 LICENSE
+#   - a README written for strangers
+#   - a sane .gitignore for the chosen language
+#   - the factory-ci security scan (security.yml) and, for a known language, ci.yml
+#
+# It does the local scaffold + first commit always. With --push it also creates the
+# GitHub repo and pushes. New repos are PUBLIC by default (public-by-default); pass
+# --private to start private (it stays public-ready so it can be flipped later).
+#
+# Usage:
+#   factory-new-repo <name> [options]
+# Options:
+#   --lang rust|python|ts|node|swift|none   language scaffold for .gitignore + ci.yml (default: none)
+#   --dir DIR               parent directory to create <name> in (default: ~/code)
+#   --description "text"     one-line description for README + GitHub repo
+#   --private               start private (default: public)
+#   --push                  also create the GitHub repo under Gabriel-is and push main
+#   --owner OWNER            GitHub owner for --push (default: Gabriel-is)
+#   --ci-ref v1              factory-ci ref the workflows pin (default: v1)
+set -euo pipefail
+
+NAME="" LANGOPT="none" PARENT="$HOME/code" DESC="" PRIVATE=0 PUSH=0 OWNER="Gabriel-is" CIREF="v1"
+IDENT_NAME="Gabriel-is"
+IDENT_EMAIL="211889516+Gabriel-is@users.noreply.github.com"
+FACTORY_CI_REPO="Gabriel-is/factory-ci"
+
+die(){ echo "factory-new-repo: $*" >&2; exit 2; }
+[ $# -ge 1 ] || die "usage: factory-new-repo <name> [options]"
+NAME="$1"; shift
+echo "$NAME" | grep -qE '^[A-Za-z0-9._-]+$' || die "repo name must match [A-Za-z0-9._-]+ (got: $NAME)"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --lang) LANGOPT="$2"; shift 2;;
+    --dir) PARENT="$2"; shift 2;;
+    --description) DESC="$2"; shift 2;;
+    --private) PRIVATE=1; shift;;
+    --push) PUSH=1; shift;;
+    --owner) OWNER="$2"; shift 2;;
+    --ci-ref) CIREF="$2"; shift 2;;
+    *) die "unknown option: $1";;
+  esac
+done
+case "$LANGOPT" in rust|python|ts|node|swift|none) ;; *) die "unknown --lang: $LANGOPT";; esac
+
+DEST="$PARENT/$NAME"
+[ -e "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null || true)" ] && die "$DEST exists and is not empty"
+mkdir -p "$DEST"
+cd "$DEST"
+
+git init -q
+git symbolic-ref HEAD refs/heads/main 2>/dev/null || true
+# repo-local identity so no real name / hostname is ever committed (git-identity-before-public)
+git config user.name  "$IDENT_NAME"
+git config user.email "$IDENT_EMAIL"
+
+# --- LICENSE (AGPL-3.0, canonical copy from factory-ci) ---
+if [ -f "$HOME/code/factory-ci/LICENSE" ]; then
+  cp "$HOME/code/factory-ci/LICENSE" LICENSE
+elif command -v gh >/dev/null && gh api "repos/$FACTORY_CI_REPO/contents/LICENSE" --jq .content 2>/dev/null | base64 -d > LICENSE 2>/dev/null && [ -s LICENSE ]; then
+  :
+else
+  die "could not obtain AGPL-3.0 LICENSE (need ~/code/factory-ci/LICENSE or gh access to $FACTORY_CI_REPO)"
+fi
+
+# --- README written for strangers ---
+DESC_LINE="${DESC:-One-line description goes here.}"
+cat > README.md <<EOF
+# $NAME
+
+$DESC_LINE
+
+## What it is
+
+Explain, for someone who has never seen this project, what it does and why it exists.
+
+## Status
+
+Early. Interfaces may change.
+
+## Install / use
+
+\`\`\`
+# how to build and run it
+\`\`\`
+
+## License
+
+[AGPL-3.0](LICENSE). Network use counts as distribution, so hosted forks must share their source too.
+EOF
+
+# --- .gitignore ---
+{
+  echo "# OS / editor"
+  echo ".DS_Store"
+  echo "*.swp"
+  echo ""
+  echo "# secrets / local config (never commit these)"
+  echo ".env"
+  echo ".env.*"
+  echo "!.env.example"
+  echo "*.local"
+  echo ".mcp.json"
+  case "$LANGOPT" in
+    rust)   printf '\n# rust\n/target\n**/*.rs.bk\n';;
+    python) printf '\n# python\n__pycache__/\n*.py[cod]\n.venv/\nvenv/\ndist/\nbuild/\n*.egg-info/\n';;
+    ts|node) printf '\n# node\nnode_modules/\ndist/\nbuild/\ncoverage/\n*.tsbuildinfo\n';;
+    swift)  printf '\n# swift / xcode\n.build/\nDerivedData/\n*.xcuserstate\nxcuserdata/\n';;
+  esac
+} > .gitignore
+
+# --- CI: security scan always; language CI when known ---
+mkdir -p .github/workflows
+if [ "$PRIVATE" = "1" ]; then RUNSON='["self-hosted","macOS","ARM64","mini"]'; else RUNSON='"ubuntu-latest"'; fi
+cat > .github/workflows/security.yml <<EOF
+name: security
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "23 9 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  security:
+    uses: $FACTORY_CI_REPO/.github/workflows/security.yml@$CIREF
+    with:
+      runs-on: '$RUNSON'
+EOF
+
+if [ "$LANGOPT" != "none" ]; then
+  WF="$LANGOPT"; [ "$LANGOPT" = "node" ] && WF="ts"
+  cat > .github/workflows/ci.yml <<EOF
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+jobs:
+  $WF:
+    uses: $FACTORY_CI_REPO/.github/workflows/$WF.yml@$CIREF
+    with:
+      runs-on: '$RUNSON'
+EOF
+fi
+
+git add -A
+git commit -q -m "Initial commit: AGPL LICENSE, README, .gitignore, factory-ci security scan"
+
+echo "created $DEST (lang=$LANGOPT, $([ "$PRIVATE" = 1 ] && echo private || echo public))"
+echo "identity: $IDENT_NAME <$IDENT_EMAIL>"
+
+if [ "$PUSH" = "1" ]; then
+  VIS=public; [ "$PRIVATE" = 1 ] && VIS=private
+  command -v gh >/dev/null || die "gh not installed (needed for --push)"
+  gh repo create "$OWNER/$NAME" "--$VIS" ${DESC:+--description "$DESC"} --source . --remote origin --push
+  echo "pushed to https://github.com/$OWNER/$NAME ($VIS)"
+  echo "NOTE: for a public repo, set branch protection on main by hand (required checks, no force-push)."
+  echo "      for a private repo, ensure a self-hosted runner is registered on the Mini."
+else
+  echo "local only. To publish: factory-new-repo ... --push   (or: gh repo create $OWNER/$NAME --public --source . --remote origin --push)"
+fi

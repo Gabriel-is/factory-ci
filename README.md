@@ -10,6 +10,20 @@ Reusable GitHub Actions workflows for the "dark factory": every change runs the 
 | `swift.yml` | `xcodebuild test` on an iOS simulator, or `swift test` |
 | `security.yml` | gitleaks (secrets), osv-scanner (Cargo/npm/pip/Go deps), cargo-audit + npm audit (reports), semgrep `p/default` |
 
+## New repos born ready: `bin/factory-new-repo`
+
+Create a repo that is public-ready from commit 1 — noreply identity, AGPL-3.0 LICENSE, a README written for strangers, a sane `.gitignore`, and the `security.yml` scan (plus `ci.yml` for a known language) all in the first commit:
+
+```
+factory-new-repo <name> --lang rust|python|ts|node|swift|none [--description "..."] [--private] [--push]
+```
+
+- Sets the repo-local identity to `Gabriel-is <211889516+Gabriel-is@users.noreply.github.com>` before the first commit, so no real name or hostname is ever committed.
+- `.gitignore` ignores `.env*`, `*.local` and `.mcp.json` by default (so secrets and local config are never committed) plus language build output.
+- Public by default (public-by-default). `--private` starts private but keeps it public-ready for a later flip; it wires `security.yml`/`ci.yml` to the self-hosted Mini runner instead of hosted.
+- `--push` creates the GitHub repo under `Gabriel-is` and pushes `main`. Without it, the scaffold is local only.
+- AGPL text is copied from this repo's canonical `LICENSE` (or fetched from `Gabriel-is/factory-ci` via `gh`).
+
 ## Use
 
 Add `.github/workflows/ci.yml` to a repo:
