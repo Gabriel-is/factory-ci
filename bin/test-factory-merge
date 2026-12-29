@@ -225,7 +225,15 @@ UNDETERMINED = [
     ("a check run is not an object", [{"check_runs": ["security / security"]}]),
     ("a check run has no name", [{"check_runs": [{"id": 1, "status": "completed"}]}]),
     ("a check run has no status", [{"check_runs": [{"id": 1, "name": "security"}]}]),
-    ("a check run has no id", [{"check_runs": [{"name": "security", "status": "completed"}]}]),
+    ("a check run has no id", [{"check_runs": [{"name": "security", "status": "completed",
+                                                "conclusion": "success"}]}]),
+    # `status: completed` with no `conclusion` made evaluate()'s rule-2 loop raise a bare
+    # KeyError instead of refusing with a reason. Found in review round 2.
+    ("a completed check run has no conclusion",
+     [{"check_runs": [{"id": 1, "name": "security", "status": "completed"}]}]),
+    ("a check run's conclusion is not a string",
+     [{"check_runs": [{"id": 1, "name": "security", "status": "completed",
+                       "conclusion": 7}]}]),
     ("response is null", None),
 ]
 for name, payload in UNDETERMINED:
@@ -297,8 +305,9 @@ DEFAULT = object()  # distinct from None, which is a payload a fixture may want 
 
 class FakeApi:
     def __init__(self, check_pages, comments=REVIEW_OK, pr=DEFAULT, repo_view=DEFAULT,
-                 status=DEFAULT):
+                 status=DEFAULT, gh_fails=()):
         self.check_pages, self.comments = check_pages, comments
+        self.gh_calls, self.gh_fails = [], set(gh_fails)
         self.pr = pr if pr is not DEFAULT else {
             "state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE",
             "headRefOid": SHA, "baseRefName": "main", "title": "t",
@@ -335,7 +344,12 @@ class FakeApi:
         raise AssertionError(f"unexpected paged({path})")
 
     def _gh(self, *args, input=None):
-        raise AssertionError(f"cmd_check must not call gh in check mode: {args}")
+        # Records what the merge path actually does. `gh_fails` names a subcommand that
+        # should fail, so the comment-post and merge failure branches can be exercised.
+        self.gh_calls.append((args, input))
+        if args[1] in self.gh_fails:
+            raise fm.GateUndetermined(f"gh {args[1]} failed (exit 1): simulated")
+        return ""
 
 
 def evaluated(name, payload, want_ok, want_reason=None, override=None, **kw):
@@ -418,6 +432,62 @@ if rc == 0 and "SECURITY SCAN OVERRIDE" in out and "SECURITY SCAN OVERRIDDEN" in
 else:
     bad("cmd_check(): an override is loud in the output, never silent",
         f"rc={rc} out={out!r:.400}")
+
+
+# --- 7. the merge path: the override's guarantees must be enforced, not just described ---
+
+
+def merged(payload, override=None, gh_fails=(), **kw):
+    import io
+    import contextlib
+    buf = io.StringIO()
+    with FakeApi(payload, gh_fails=gh_fails, **kw) as api, contextlib.redirect_stdout(buf):
+        rc = fm.cmd_check(REPO, 1, True, override)
+    return rc, buf.getvalue(), api.gh_calls
+
+
+rc, out, calls = merged(BLAST_GOOD)
+if rc == 0 and len(calls) == 1 and calls[0][0][:2] == ("pr", "merge") and "MERGED" in out:
+    ok("merge: a green scan squash-merges, with no override noise")
+else:
+    bad("merge: a green scan squash-merges, with no override noise",
+        f"rc={rc} calls={calls} out={out!r:.300}")
+
+rc, out, calls = merged(PADMOUSE, override="docs-only repo, nothing to scan")
+comment = next((c for c in calls if c[0][:2] == ("pr", "comment")), None)
+if rc != 0:
+    bad("merge: an override leaves a durable record on the PR", f"rc={rc} out={out!r:.300}")
+elif comment is None:
+    bad("merge: an override leaves a durable record on the PR", f"no comment posted: {calls}")
+elif fm.OVERRIDE_MARKER not in comment[1] or "docs-only repo, nothing to scan" not in comment[1]:
+    bad("merge: an override leaves a durable record on the PR",
+        f"comment body lacks the marker or the reason: {comment[1]!r:.300}")
+elif SHA not in comment[1]:
+    bad("merge: an override leaves a durable record on the PR",
+        "comment body does not name the head commit")
+elif [c[0][:2] for c in calls] != [("pr", "comment"), ("pr", "merge")]:
+    bad("merge: an override leaves a durable record on the PR",
+        f"the record must be posted before the merge: {[c[0][:2] for c in calls]}")
+elif "SECURITY SCAN OVERRIDDEN" not in out:
+    bad("merge: an override leaves a durable record on the PR",
+        f"MERGED line is not marked: {out!r:.300}")
+else:
+    ok("merge: an override leaves a durable record on the PR")
+
+# An override with no record is exactly the silent skip this whole PR is about.
+rc, out, calls = merged(PADMOUSE, override="docs-only repo, nothing to scan",
+                        gh_fails=("comment",))
+if rc == 1 and "REFUSED" in out and not any(c[0][:2] == ("pr", "merge") for c in calls):
+    ok("merge: refuses when the override record cannot be posted")
+else:
+    bad("merge: refuses when the override record cannot be posted",
+        f"rc={rc} calls={[c[0][:2] for c in calls]} out={out!r:.300}")
+
+rc, out, _ = merged(BLAST_GOOD, gh_fails=("merge",))
+if rc == 2 and "MERGED" not in out:
+    ok("merge: a failed merge call is not reported as merged")
+else:
+    bad("merge: a failed merge call is not reported as merged", f"rc={rc} out={out!r:.300}")
 
 print("---")
 print(f"{PASS} passed, {FAIL} failed")

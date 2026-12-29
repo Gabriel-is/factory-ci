@@ -139,6 +139,9 @@ def latest_check_runs(pages):
                 raise GateUndetermined("a check run has no usable 'name'/'status'")
             if not isinstance(r.get("id"), int):
                 raise GateUndetermined(f"check run '{r['name']}' has no usable 'id'")
+            if "conclusion" not in r or not isinstance(r["conclusion"], (str, type(None))):
+                raise GateUndetermined(
+                    f"check run '{r['name']}' has no usable 'conclusion'")
             k = r["name"]
             if k not in latest or r["id"] > latest[k]["id"]:
                 latest[k] = r
