@@ -184,7 +184,7 @@ This replaces an earlier "the `v1` tag moves forward" policy, which caused a sil
 | log | `log not found` | ~645 lines, with a scan result table |
 | **check run on the commit** | **none** | `security / security` |
 
-That red entry, plus the run-failure email GitHub sends the triggering actor, is the whole of the warning — easy to read as "that flaky workflow again", especially when something else on the same commit is also red. The part that bites is the last row: **no check run is created at all**, so the commit, the PR's check list and `bin/factory-merge`'s gate never see a security check — and a gate that requires "every check that exists is green" is satisfied by a check that does not exist. It fails *open*. A moving tag that nobody remembers to move is therefore invisible, whereas a stale exact pin is at least auditable:
+That red entry, plus the run-failure email GitHub sends the triggering actor, is the whole of the warning — easy to read as "that flaky workflow again", especially when something else on the same commit is also red. The part that bites is the last row: **no check run is created at all**, so the commit, the PR's check list and `bin/factory-merge`'s gate never see a security check — and a gate that requires only "every check that exists is green" is satisfied by a check that does not exist. That is how this gate used to fail *open*; rule 3 below now asserts the scan's presence, so the same dead ref is a refusal instead. A moving tag that nobody remembers to move is therefore invisible, whereas a stale exact pin is at least auditable:
 
 ```
 gh api repos/<owner>/<repo>/contents/.github/workflows/security.yml \
@@ -193,7 +193,7 @@ gh api repos/<owner>/<repo>/contents/.github/workflows/security.yml \
 
 `bin/factory-new-repo` defaults to the current tag and refuses to scaffold a ref that does not carry the workflows it is about to reference.
 
-**Known gap:** that guard only covers repos born from the scaffolder. A hand-written workflow, or a bad edit to an existing one, still produces a missing check that the merge gate accepts, because the gate does not require a security check to exist — it only requires that the checks which do exist are green. Closing it means asserting a `security*` check on the head commit in `bin/factory-merge`. Until then, the audit loop above is the backstop.
+**That guard only covers repos born from the scaffolder.** A hand-written workflow, or a bad edit to an existing one, still produces a missing check — which is why the merge gate asserts the scan separately (rule 3) rather than trusting the scaffolder. The audit loop above is the second backstop, for repos whose pin is stale but resolvable.
 
 | tag | contains |
 | --- | --- |
