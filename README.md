@@ -111,7 +111,15 @@ The reason is required and must be at least 10 characters. It waives **absence o
 
 The correct fix for almost every repo is not the override: add `.github/workflows/security.yml` from this repo (`bin/factory-new-repo` scaffolds it).
 
-`bin/test-factory-merge` pins all of this offline, against check-run payloads captured from real commits. It runs on every PR here as the `gate-guard` check.
+`bin/test-factory-merge` pins all of this offline, against check-run payloads captured from real commits: the
+matching rule, both refusal cases, every fail-closed path, the wiring in `evaluate()`/`cmd_check()`, and the
+merge path itself (the override record is posted before the merge, and a merge whose record cannot be posted is
+refused). It runs on every PR here as the `gate-guard` check.
+
+Rule 3 trusts the check's **name**, not its origin: any green check run with a `security`-shaped name satisfies
+it, including one a PR's own workflow defines. Rule 4's trusted-reviewer requirement is the backstop. Requiring
+the run to come from this repo's reusable workflow is possible (the check-runs API exposes the app and workflow
+path) and is on the Aegis hardening backlog.
 
 Public repos also get real GitHub protection on `main` (set by hand per repo, not by this tooling): required checks, no force-push, no deletion, no required human review. `skills/factory-merge/SKILL.md` is the Claude Code skill that drives it.
 
