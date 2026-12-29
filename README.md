@@ -36,7 +36,7 @@ on:
     branches: [main]
 jobs:
   rust:
-    uses: Gabriel-is/factory-ci/.github/workflows/rust.yml@v1
+    uses: Gabriel-is/factory-ci/.github/workflows/rust.yml@v1.1
     with:
       runs-on: '"ubuntu-latest"'
 ```
@@ -66,7 +66,7 @@ permissions:
   contents: read
 jobs:
   security:
-    uses: Gabriel-is/factory-ci/.github/workflows/security.yml@v1
+    uses: Gabriel-is/factory-ci/.github/workflows/security.yml@v1.1
     with:
       runs-on: '"ubuntu-latest"'   # private repos: '["self-hosted","macOS","ARM64","mini"]'
 ```
@@ -94,7 +94,44 @@ Public repos also get real GitHub protection on `main` (set by hand per repo, no
 
 ## Versions
 
-Callers pin `@v1`. The `v1` tag moves forward for compatible changes; breaking input changes get `v2`.
+**Tags are immutable snapshots. They are never moved.** Callers pin an exact tag — currently `@v1.1` — and a new release gets a new tag.
+
+This replaces an earlier "the `v1` tag moves forward" policy, which caused a silent outage: `security.yml` was added after `v1` was cut and the tag was never moved, so every caller pinning `@v1` got a security job that GitHub resolved to nothing. It ended in about a second with no log, which reads as green at a glance. A ref that is missing a workflow fails *open*, so a moving tag that nobody remembers to move is invisible; a stale exact pin is at least auditable:
+
+```
+gh api repos/<owner>/<repo>/contents/.github/workflows/security.yml \
+  -H "Accept: application/vnd.github.raw" | grep factory-ci
+```
+
+`bin/factory-new-repo` defaults to the current tag and refuses to scaffold a ref that does not carry the workflows it is about to reference.
+
+| tag | contains |
+| --- | --- |
+| `v1` | reusable language CI (`python`, `rust`, `swift`, `ts`) only — **no `security.yml`** |
+| `v1.1` | the above, byte-identical, plus `security.yml` (and this repo's own `self-security.yml`) |
+
+Immutable tags have one cost, and it is the mirror of the bug above: **a fix to `security.yml` does not reach any existing caller on its own.** Under the old moving-tag policy it would have. So cutting a tag is not done until the callers are moved.
+
+When cutting a new tag, in the same PR:
+
+1. bump the `--ci-ref` default in `bin/factory-new-repo`;
+2. bump the examples above and the per-workflow header comments;
+3. add a row to the tag table.
+
+Then, before calling the release done, list every caller and open a bump PR for each:
+
+```
+for r in $(gh repo list Gabriel-is --limit 200 --json name --jq '.[].name'); do
+  for f in $(gh api "repos/Gabriel-is/$r/contents/.github/workflows" --jq '.[].name' 2>/dev/null); do
+    gh api "repos/Gabriel-is/$r/contents/.github/workflows/$f" \
+      -H "Accept: application/vnd.github.raw" 2>/dev/null \
+      | grep -o "factory-ci/\.github/workflows/[a-z-]*\.yml@[A-Za-z0-9._-]*" \
+      | sed "s|^|$r $f |"
+  done
+done
+```
+
+Run the same loop to audit for stale pins at any time. `bin/test-factory-new-repo` covers the scaffolder's ref guard and runs on every PR here.
 
 ## License
 

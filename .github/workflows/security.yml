@@ -1,7 +1,7 @@
 # Reusable security scan: secrets (gitleaks), vulnerable dependencies (osv-scanner,
 # plus cargo-audit and npm audit as reports), and code patterns (semgrep).
 # Call from a repo's .github/workflows/security.yml with
-# `uses: Gabriel-is/factory-ci/.github/workflows/security.yml@v1`.
+# `uses: Gabriel-is/factory-ci/.github/workflows/security.yml@v1.1`.
 #
 # Modes (picked from the event):
 # - pull_request: scans only what the PR adds. Fails on any secret in the PR's

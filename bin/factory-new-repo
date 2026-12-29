@@ -21,10 +21,14 @@
 #   --private               start private (default: public)
 #   --push                  also create the GitHub repo under Gabriel-is and push main
 #   --owner OWNER            GitHub owner for --push (default: Gabriel-is)
-#   --ci-ref v1              factory-ci ref the workflows pin (default: v1)
+#   --ci-ref v1.1            factory-ci ref the workflows pin (default: v1.1)
+#
+# Tags are immutable snapshots, so --ci-ref must name a ref that actually carries
+# security.yml. The scaffold verifies this before writing anything: v1 predates
+# security.yml, and pinning it produced a security job that resolved to nothing.
 set -euo pipefail
 
-NAME="" LANGOPT="none" PARENT="$HOME/code" DESC="" PRIVATE=0 PUSH=0 OWNER="Gabriel-is" CIREF="v1"
+NAME="" LANGOPT="none" PARENT="$HOME/code" DESC="" PRIVATE=0 PUSH=0 OWNER="Gabriel-is" CIREF="v1.1"
 IDENT_NAME="Gabriel-is"
 IDENT_EMAIL="211889516+Gabriel-is@users.noreply.github.com"
 FACTORY_CI_REPO="Gabriel-is/factory-ci"
@@ -32,7 +36,7 @@ FACTORY_CI_REPO="Gabriel-is/factory-ci"
 die(){ echo "factory-new-repo: $*" >&2; exit 2; }
 [ $# -ge 1 ] || die "usage: factory-new-repo <name> [options]"
 NAME="$1"; shift
-echo "$NAME" | grep -qE '^[A-Za-z0-9._-]+$' || die "repo name must match [A-Za-z0-9._-]+ (got: $NAME)"
+grep -qE '^[A-Za-z0-9._-]+$' <<<"$NAME" || die "repo name must match [A-Za-z0-9._-]+ (got: $NAME)"
 while [ $# -gt 0 ]; do
   case "$1" in
     --lang) LANGOPT="$2"; shift 2;;
@@ -46,6 +50,75 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$LANGOPT" in rust|python|ts|node|swift|none) ;; *) die "unknown --lang: $LANGOPT";; esac
+# The ref is interpolated into a gh api query string AND written verbatim into the
+# generated YAML. Without a charset check, a ref containing `&` is checked against one
+# ref and written as another (`v1.1&x=1` passes, then GitHub cannot resolve it) — the
+# same fail-open shape this guard exists to prevent. An empty ref is worse still: the
+# contents query falls through to the default branch and passes.
+[ -n "$CIREF" ] || die "--ci-ref must not be empty"
+grep -qE '^[A-Za-z0-9._/-]+$' <<<"$CIREF" || die "--ci-ref must match [A-Za-z0-9._/-]+ (got: $CIREF)"
+
+# --- verify the pinned ref actually carries the workflows we are about to reference ---
+# Without this, a ref that lacks security.yml scaffolds a security job that GitHub
+# resolves to nothing: no jobs, no log, and — the part that actually bites — no check
+# run on the commit at all, so the factory-merge gate never sees a security check.
+# Four outcomes, kept distinct so the error message can tell the truth:
+#   0 = present   1 = ref exists but workflow absent   2 = could not check
+#   3 = ref does not exist
+ref_has_workflow() {
+  local path=".github/workflows/$1"
+  if command -v gh >/dev/null 2>&1; then
+    if gh api "repos/$FACTORY_CI_REPO/contents/$path?ref=$CIREF" --jq .sha >/dev/null 2>&1; then
+      return 0
+    fi
+    # Tell "no such ref" apart from "ref is fine, workflow missing", and both apart
+    # from "gh cannot reach GitHub at all".
+    if gh api "repos/$FACTORY_CI_REPO/commits/$CIREF" --jq .sha >/dev/null 2>&1; then
+      return 1
+    fi
+    if gh api "repos/$FACTORY_CI_REPO" --jq .name >/dev/null 2>&1; then
+      return 3
+    fi
+  fi
+  # Offline or unauthenticated: fall back to the local clone. refs/remotes/origin/* is
+  # remote-backed; a bare tag is not, so a local-only tag can satisfy the second branch.
+  # Hence the warning: local evidence only, existence on GitHub unverified.
+  if [ -d "$HOME/code/factory-ci/.git" ]; then
+    local sha
+    sha="$(git -C "$HOME/code/factory-ci" rev-parse --verify --quiet \
+            "refs/remotes/origin/$CIREF^{commit}" 2>/dev/null ||
+          git -C "$HOME/code/factory-ci" rev-parse --verify --quiet \
+            "refs/tags/$CIREF^{commit}" 2>/dev/null || true)"
+    if [ -n "$sha" ]; then
+      echo "factory-new-repo: WARNING: GitHub unreachable. Checked $CIREF against the local clone only;" >&2
+      echo "                  that it also exists on GitHub is unverified. Re-check before pushing." >&2
+      git -C "$HOME/code/factory-ci" cat-file -e "$sha:$path" 2>/dev/null && return 0
+      return 1
+    fi
+  fi
+  return 2
+}
+REQUIRED_WFS="security.yml"
+if [ "$LANGOPT" != "none" ]; then
+  _wf="$LANGOPT"; [ "$LANGOPT" = "node" ] && _wf="ts"
+  REQUIRED_WFS="$REQUIRED_WFS $_wf.yml"
+fi
+for _w in $REQUIRED_WFS; do
+  ref_has_workflow "$_w" && continue
+  case $? in
+    1) die "$FACTORY_CI_REPO@$CIREF has no .github/workflows/$_w — pinning it would scaffold a job that never runs. Pick a ref that has it (see the tag table in the factory-ci README).";;
+    3) die "$FACTORY_CI_REPO has no ref '$CIREF'. Check the spelling, or pick a tag from the table in the factory-ci README.";;
+    *) die "could not verify that $FACTORY_CI_REPO@$CIREF has .github/workflows/$_w (no gh access and no usable local clone at ~/code/factory-ci). Refusing to scaffold a ref that may resolve to nothing.";;
+  esac
+done
+
+# A branch is a moving ref, which contradicts the immutable-pin policy. Allowed, because
+# it is useful for testing an unreleased workflow, but never silently.
+if command -v gh >/dev/null 2>&1 &&
+   gh api "repos/$FACTORY_CI_REPO/branches/$CIREF" --jq .name >/dev/null 2>&1; then
+  echo "factory-new-repo: WARNING: '$CIREF' is a branch, not a tag. The scaffolded workflows will" >&2
+  echo "                  follow it as it moves. Pin an immutable tag before this repo matters." >&2
+fi
 
 DEST="$PARENT/$NAME"
 [ -e "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null || true)" ] && die "$DEST exists and is not empty"
