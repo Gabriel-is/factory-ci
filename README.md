@@ -36,7 +36,7 @@ on:
     branches: [main]
 jobs:
   rust:
-    uses: Gabriel-is/factory-ci/.github/workflows/rust.yml@v1
+    uses: Gabriel-is/factory-ci/.github/workflows/rust.yml@v1.1
     with:
       runs-on: '"ubuntu-latest"'
 ```
@@ -66,7 +66,7 @@ permissions:
   contents: read
 jobs:
   security:
-    uses: Gabriel-is/factory-ci/.github/workflows/security.yml@v1
+    uses: Gabriel-is/factory-ci/.github/workflows/security.yml@v1.1
     with:
       runs-on: '"ubuntu-latest"'   # private repos: '["self-hosted","macOS","ARM64","mini"]'
 ```
@@ -94,7 +94,23 @@ Public repos also get real GitHub protection on `main` (set by hand per repo, no
 
 ## Versions
 
-Callers pin `@v1`. The `v1` tag moves forward for compatible changes; breaking input changes get `v2`.
+**Tags are immutable snapshots. They are never moved.** Callers pin an exact tag — currently `@v1.1` — and a new release gets a new tag.
+
+This replaces an earlier "the `v1` tag moves forward" policy, which caused a silent outage: `security.yml` was added after `v1` was cut and the tag was never moved, so every caller pinning `@v1` got a security job that GitHub resolved to nothing. It ended in about a second with no log, which reads as green at a glance. A ref that is missing a workflow fails *open*, so a moving tag that nobody remembers to move is invisible; a stale exact pin is at least auditable:
+
+```
+gh api repos/<owner>/<repo>/contents/.github/workflows/security.yml \
+  -H "Accept: application/vnd.github.raw" | grep factory-ci
+```
+
+`bin/factory-new-repo` defaults to the current tag and refuses to scaffold a ref that does not carry the workflows it is about to reference.
+
+| tag | contains |
+| --- | --- |
+| `v1` | language CI (`lint`, `python`, `rust`, `swift`, `ts`) only — **no `security.yml`** |
+| `v1.1` | the above, byte-identical, plus `security.yml` |
+
+When cutting a new tag, bump the `--ci-ref` default in `bin/factory-new-repo`, the examples above, and the per-workflow header comments in the same PR.
 
 ## License
 

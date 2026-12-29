@@ -21,10 +21,14 @@
 #   --private               start private (default: public)
 #   --push                  also create the GitHub repo under Gabriel-is and push main
 #   --owner OWNER            GitHub owner for --push (default: Gabriel-is)
-#   --ci-ref v1              factory-ci ref the workflows pin (default: v1)
+#   --ci-ref v1.1            factory-ci ref the workflows pin (default: v1.1)
+#
+# Tags are immutable snapshots, so --ci-ref must name a ref that actually carries
+# security.yml. The scaffold verifies this before writing anything: v1 predates
+# security.yml, and pinning it produced a security job that resolved to nothing.
 set -euo pipefail
 
-NAME="" LANGOPT="none" PARENT="$HOME/code" DESC="" PRIVATE=0 PUSH=0 OWNER="Gabriel-is" CIREF="v1"
+NAME="" LANGOPT="none" PARENT="$HOME/code" DESC="" PRIVATE=0 PUSH=0 OWNER="Gabriel-is" CIREF="v1.1"
 IDENT_NAME="Gabriel-is"
 IDENT_EMAIL="211889516+Gabriel-is@users.noreply.github.com"
 FACTORY_CI_REPO="Gabriel-is/factory-ci"
@@ -46,6 +50,31 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$LANGOPT" in rust|python|ts|node|swift|none) ;; *) die "unknown --lang: $LANGOPT";; esac
+
+# --- verify the pinned ref actually carries the workflows we are about to reference ---
+# Without this, a ref that lacks security.yml scaffolds a security job that GitHub
+# resolves to nothing: it ends in ~0s with no log, which reads as "green" at a glance.
+ref_has_workflow() {
+  local wf="$1" path=".github/workflows/$1"
+  if command -v gh >/dev/null 2>&1 &&
+     gh api "repos/$FACTORY_CI_REPO/contents/$path?ref=$CIREF" --jq .sha >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ -d "$HOME/code/factory-ci/.git" ] &&
+     git -C "$HOME/code/factory-ci" cat-file -e "$CIREF:$path" 2>/dev/null; then
+    return 0
+  fi
+  return 1
+}
+REQUIRED_WFS="security.yml"
+if [ "$LANGOPT" != "none" ]; then
+  _wf="$LANGOPT"; [ "$LANGOPT" = "node" ] && _wf="ts"
+  REQUIRED_WFS="$REQUIRED_WFS $_wf.yml"
+fi
+for _w in $REQUIRED_WFS; do
+  ref_has_workflow "$_w" ||
+    die "$FACTORY_CI_REPO@$CIREF has no .github/workflows/$_w — pinning it would scaffold a job that never runs. Pick a newer --ci-ref."
+done
 
 DEST="$PARENT/$NAME"
 [ -e "$DEST" ] && [ -n "$(ls -A "$DEST" 2>/dev/null || true)" ] && die "$DEST exists and is not empty"

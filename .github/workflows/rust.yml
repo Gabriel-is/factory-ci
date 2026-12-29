@@ -1,5 +1,5 @@
 # Reusable Rust CI: fmt, clippy, test.
-# Call from a repo's .github/workflows/ci.yml with `uses: Gabriel-is/factory-ci/.github/workflows/rust.yml@v1`.
+# Call from a repo's .github/workflows/ci.yml with `uses: Gabriel-is/factory-ci/.github/workflows/rust.yml@v1.1`.
 name: rust
 
 on:
