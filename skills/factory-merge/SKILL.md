@@ -15,9 +15,18 @@ The script: `~/.local/bin/factory-merge` (source: `Gabriel-is/factory-ci`, `bin/
 
 1. PR open, not draft, targets the default branch, no conflicts.
 2. Head commit has at least one check run, all finished, each `success`, `skipped` or `neutral` (not all skipped). Legacy statuses all `success`.
-3. A factory review comment by a trusted login (the repo owner, plus `FACTORY_REVIEWERS`) exists for the current head commit with `Verdict: PASS`, and none says FAIL. Marker comments from anyone else are ignored. Pushing a new commit makes the review stale, so review again.
+3. A **security scan check run is present on the head commit and concluded `success`**. Rule 2 only punishes a check that exists and is red; a scan that never ran attaches no check run at all, so presence is asserted separately. A check counts when any `/`-separated segment of its name is `security` or starts with `security` plus a separator (`security / security`, `security-macos / security`, a bare `security`). `skipped` and `neutral` do not count here.
+4. A factory review comment by a trusted login (the repo owner, plus `FACTORY_REVIEWERS`) exists for the current head commit with `Verdict: PASS`, and none says FAIL. Marker comments from anyone else are ignored. Pushing a new commit makes the review stale, so review again.
 
-It merges with `--match-head-commit`, so a push that lands mid-merge aborts it.
+It merges with `--match-head-commit`, so a push that lands mid-merge aborts it. The gate fails **closed**: if it can't be determined (gh failure, rate limit, an unexpected API shape) it refuses and says why.
+
+If the gate refuses for a missing security scan, the fix is almost always to add `.github/workflows/security.yml` from `Gabriel-is/factory-ci` to that repo (pinned to a ref that HAS it — `bin/factory-new-repo` scaffolds it correctly) and push. Only a repo with genuinely nothing to scan uses the explicit override, and the reason goes in a comment on the PR:
+
+```
+factory-merge merge Gabriel-is/<repo> <n> --allow-missing-security-scan '<why this repo has nothing to scan>'
+```
+
+It waives absence only — a security check that exists and is not green is never waived. Never reach for it to get a merge unstuck.
 
 ## Steps
 
