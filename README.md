@@ -114,6 +114,12 @@ opens is not a security control.
 Revisit if free macOS capacity recovers or the repo starts paying for runners: put the job back
 in `self-security.yml` and the per-PR check returns with no other change.
 
+One thing to know about moving a check to a schedule: GitHub **disables a scheduled workflow
+after 60 days with no repo activity**, and says so only by email. A nightly that has quietly
+stopped existing looks exactly like a nightly that keeps passing. If factory-ci goes quiet for
+two months, check that `nightly-macos-security` is still enabled
+(`gh workflow list -R Gabriel-is/factory-ci`).
+
 ## The merge gate (`factory-merge`)
 
 No human reviews code. GitHub Free can't enforce branch protection on private repos, so `bin/factory-merge` is the gate. It squash-merges a PR only when:

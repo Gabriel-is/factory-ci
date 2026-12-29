@@ -87,8 +87,17 @@ jobs:
 
           Triage, then close this issue. The next failing night reopens the record.
           EOF
-          NUM="$(gh issue list -R "$REPO" --state open --limit 100 --json number,labels \
-                   --jq "[.[] | select(.labels | any(.name == \"$LABEL\"))] | .[0].number // empty")"
+          # Match on label OR title: if the label could not be applied last night, the title
+          # still finds that issue, so the degraded path does not open one issue per night.
+          # A failed list leaves NUM empty and we open a new issue -- a duplicate issue is a
+          # better outcome than a silent one.
+          NUM=""
+          if ISSUES="$(gh issue list -R "$REPO" --state open --limit 100 --json number,title,labels)"; then
+            NUM="$(printf '%s' "$ISSUES" | jq -r --arg l "$LABEL" --arg t "$TITLE" \
+              '[.[] | select((.labels | any(.name == $l)) or .title == $t)] | .[0].number // empty')"
+          else
+            echo "::warning::could not list issues; opening a new one rather than staying silent"
+          fi
           if [ -n "$NUM" ]; then
             gh issue comment "$NUM" -R "$REPO" --body-file "$BODY"
             echo "updated existing issue #$NUM"
