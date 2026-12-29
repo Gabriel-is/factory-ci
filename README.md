@@ -108,7 +108,7 @@ gh api repos/<owner>/<repo>/contents/.github/workflows/security.yml \
 | tag | contains |
 | --- | --- |
 | `v1` | language CI (`lint`, `python`, `rust`, `swift`, `ts`) only — **no `security.yml`** |
-| `v1.1` | the above, byte-identical, plus `security.yml` |
+| `v1.1` | the above, byte-identical, plus `security.yml` (and this repo's own `self-security.yml`) |
 
 When cutting a new tag, bump the `--ci-ref` default in `bin/factory-new-repo`, the examples above, and the per-workflow header comments in the same PR.
 

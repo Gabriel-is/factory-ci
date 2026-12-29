@@ -50,21 +50,43 @@ while [ $# -gt 0 ]; do
   esac
 done
 case "$LANGOPT" in rust|python|ts|node|swift|none) ;; *) die "unknown --lang: $LANGOPT";; esac
+# An empty ref would scaffold a bare `@` and, worse, make the check below query the
+# default branch and pass — the same fail-open shape this guard exists to prevent.
+[ -n "$CIREF" ] || die "--ci-ref must not be empty"
 
 # --- verify the pinned ref actually carries the workflows we are about to reference ---
 # Without this, a ref that lacks security.yml scaffolds a security job that GitHub
 # resolves to nothing: it ends in ~0s with no log, which reads as "green" at a glance.
+# Three outcomes, kept distinct so the error message can tell the truth:
+#   0 = present   1 = verified absent   2 = could not check
 ref_has_workflow() {
-  local wf="$1" path=".github/workflows/$1"
-  if command -v gh >/dev/null 2>&1 &&
-     gh api "repos/$FACTORY_CI_REPO/contents/$path?ref=$CIREF" --jq .sha >/dev/null 2>&1; then
-    return 0
+  local path=".github/workflows/$1"
+  if command -v gh >/dev/null 2>&1; then
+    if gh api "repos/$FACTORY_CI_REPO/contents/$path?ref=$CIREF" --jq .sha >/dev/null 2>&1; then
+      return 0
+    fi
+    # Distinguish "file/ref absent" from "gh cannot reach GitHub at all".
+    if gh api "repos/$FACTORY_CI_REPO" --jq .name >/dev/null 2>&1; then
+      return 1
+    fi
   fi
-  if [ -d "$HOME/code/factory-ci/.git" ] &&
-     git -C "$HOME/code/factory-ci" cat-file -e "$CIREF:$path" 2>/dev/null; then
-    return 0
+  # Offline or unauthenticated: fall back to the local clone, but only trust refs that
+  # the remote also has, so a local-only tag or branch can't pin something GitHub
+  # cannot resolve.
+  if [ -d "$HOME/code/factory-ci/.git" ]; then
+    local sha
+    sha="$(git -C "$HOME/code/factory-ci" rev-parse --verify --quiet \
+            "refs/remotes/origin/$CIREF^{commit}" 2>/dev/null ||
+          git -C "$HOME/code/factory-ci" rev-parse --verify --quiet \
+            "refs/tags/$CIREF^{commit}" 2>/dev/null || true)"
+    if [ -n "$sha" ]; then
+      echo "factory-new-repo: WARNING: GitHub unreachable. Checked $CIREF against the local clone only;" >&2
+      echo "                  that it also exists on GitHub is unverified. Re-check before pushing." >&2
+      git -C "$HOME/code/factory-ci" cat-file -e "$sha:$path" 2>/dev/null && return 0
+      return 1
+    fi
   fi
-  return 1
+  return 2
 }
 REQUIRED_WFS="security.yml"
 if [ "$LANGOPT" != "none" ]; then
@@ -72,8 +94,11 @@ if [ "$LANGOPT" != "none" ]; then
   REQUIRED_WFS="$REQUIRED_WFS $_wf.yml"
 fi
 for _w in $REQUIRED_WFS; do
-  ref_has_workflow "$_w" ||
-    die "$FACTORY_CI_REPO@$CIREF has no .github/workflows/$_w — pinning it would scaffold a job that never runs. Pick a newer --ci-ref."
+  ref_has_workflow "$_w" && continue
+  case $? in
+    1) die "$FACTORY_CI_REPO@$CIREF has no .github/workflows/$_w — pinning it would scaffold a job that never runs. Pick a ref that has it (see the tag table in the factory-ci README).";;
+    *) die "could not verify that $FACTORY_CI_REPO@$CIREF has .github/workflows/$_w (no gh access and no usable local clone at ~/code/factory-ci). Refusing to scaffold a ref that may resolve to nothing.";;
+  esac
 done
 
 DEST="$PARENT/$NAME"
