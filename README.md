@@ -171,7 +171,20 @@ Public repos also get real GitHub protection on `main` (set by hand per repo, no
 
 **Tags are immutable snapshots. They are never moved.** Callers pin an exact tag — currently `@v1.1` — and a new release gets a new tag.
 
-This replaces an earlier "the `v1` tag moves forward" policy, which caused a silent outage: `security.yml` was added after `v1` was cut and the tag was never moved, so every caller pinning `@v1` got a security job that GitHub resolved to nothing. It ended in about a second with no log, which reads as green at a glance. A ref that is missing a workflow fails *open*, so a moving tag that nobody remembers to move is invisible; a stale exact pin is at least auditable:
+This replaces an earlier "the `v1` tag moves forward" policy, which caused a silent outage: `security.yml` was added after `v1` was cut and the tag was never moved, so every caller pinning `@v1` got a security job that GitHub could not resolve.
+
+**What that looks like, precisely, because it is not what you would expect.** Measured on the last repo it happened to:
+
+| | dead ref (`@v1`) | working ref (`@v1.1`) |
+| --- | --- | --- |
+| the run's `name` | the raw file path, `.github/workflows/security.yml`, rather than the workflow's `name:` | `security` |
+| conclusion | `failure` | `success` |
+| jobs | 0 | 1, 16 steps |
+| duration | 0s (`created_at` == `updated_at`) | ~26s |
+| log | `log not found` | ~645 lines, with a scan result table |
+| **security check run on the commit** | **none** (unrelated checks still appear) | `security / security` |
+
+That red entry, plus the run-failure email GitHub sends the triggering actor, is the whole of the warning — easy to read as "that flaky workflow again", especially when something else on the same commit is also red. The part that bites is the last row: **the dead workflow run creates no check run at all**, so the commit, the PR's check list and `bin/factory-merge`'s gate never see a security check — and a gate that requires only "every check that exists is green" is satisfied by a check that does not exist. That is how this gate used to fail *open*; [rule 3](#why-rule-3-is-separate-from-rule-2) now asserts the scan's presence, so the same dead ref is a refusal instead. A moving tag that nobody remembers to move is therefore invisible, whereas a stale exact pin is at least auditable:
 
 ```
 gh api repos/<owner>/<repo>/contents/.github/workflows/security.yml \
@@ -179,6 +192,8 @@ gh api repos/<owner>/<repo>/contents/.github/workflows/security.yml \
 ```
 
 `bin/factory-new-repo` defaults to the current tag and refuses to scaffold a ref that does not carry the workflows it is about to reference.
+
+**That guard only covers repos born from the scaffolder.** A hand-written workflow, or a bad edit to an existing one, still produces a missing check — which is why the merge gate asserts the scan separately (rule 3) rather than trusting the scaffolder. The `gh api` pin check just above, and the per-repo audit loop further down, are the second backstop, for repos whose pin is stale but resolvable.
 
 | tag | contains |
 | --- | --- |
