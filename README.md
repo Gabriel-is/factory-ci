@@ -177,13 +177,14 @@ This replaces an earlier "the `v1` tag moves forward" policy, which caused a sil
 
 | | dead ref (`@v1`) | working ref (`@v1.1`) |
 | --- | --- | --- |
-| Actions tab | one red entry, named after the raw file path rather than the workflow's `name:` | `security`, green |
+| the run's `name` | the raw file path, `.github/workflows/security.yml`, rather than the workflow's `name:` | `security` |
+| conclusion | `failure` | `success` |
 | jobs | 0 | 1, 16 steps |
 | duration | 0s (`created_at` == `updated_at`) | ~26s |
 | log | `log not found` | ~645 lines, with a scan result table |
 | **check run on the commit** | **none** | `security / security` |
 
-The red entry in the Actions tab is the only hint, and nobody looks there. The part that bites is the last row: **no check run is created at all**, so the commit, the PR's check list and `bin/factory-merge`'s gate never see a security check — and a gate that requires "every check that exists is green" is satisfied by a check that does not exist. It fails *open*. A moving tag that nobody remembers to move is therefore invisible, whereas a stale exact pin is at least auditable:
+That red entry, plus the run-failure email GitHub sends the triggering actor, is the whole of the warning — easy to read as "that flaky workflow again", especially when something else on the same commit is also red. The part that bites is the last row: **no check run is created at all**, so the commit, the PR's check list and `bin/factory-merge`'s gate never see a security check — and a gate that requires "every check that exists is green" is satisfied by a check that does not exist. It fails *open*. A moving tag that nobody remembers to move is therefore invisible, whereas a stale exact pin is at least auditable:
 
 ```
 gh api repos/<owner>/<repo>/contents/.github/workflows/security.yml \
