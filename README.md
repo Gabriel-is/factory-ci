@@ -107,10 +107,31 @@ gh api repos/<owner>/<repo>/contents/.github/workflows/security.yml \
 
 | tag | contains |
 | --- | --- |
-| `v1` | language CI (`lint`, `python`, `rust`, `swift`, `ts`) only — **no `security.yml`** |
+| `v1` | reusable language CI (`python`, `rust`, `swift`, `ts`) only — **no `security.yml`** |
 | `v1.1` | the above, byte-identical, plus `security.yml` (and this repo's own `self-security.yml`) |
 
-When cutting a new tag, bump the `--ci-ref` default in `bin/factory-new-repo`, the examples above, and the per-workflow header comments in the same PR.
+Immutable tags have one cost, and it is the mirror of the bug above: **a fix to `security.yml` does not reach any existing caller on its own.** Under the old moving-tag policy it would have. So cutting a tag is not done until the callers are moved.
+
+When cutting a new tag, in the same PR:
+
+1. bump the `--ci-ref` default in `bin/factory-new-repo`;
+2. bump the examples above and the per-workflow header comments;
+3. add a row to the tag table.
+
+Then, before calling the release done, list every caller and open a bump PR for each:
+
+```
+for r in $(gh repo list Gabriel-is --limit 200 --json name --jq '.[].name'); do
+  for f in $(gh api "repos/Gabriel-is/$r/contents/.github/workflows" --jq '.[].name' 2>/dev/null); do
+    gh api "repos/Gabriel-is/$r/contents/.github/workflows/$f" \
+      -H "Accept: application/vnd.github.raw" 2>/dev/null \
+      | grep -o "factory-ci/\.github/workflows/[a-z-]*\.yml@[A-Za-z0-9._-]*" \
+      | sed "s|^|$r $f |"
+  done
+done
+```
+
+Run the same loop to audit for stale pins at any time. `bin/test-factory-new-repo` covers the scaffolder's ref guard and runs on every PR here.
 
 ## License
 

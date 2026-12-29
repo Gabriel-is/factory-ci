@@ -3,9 +3,29 @@ on:
   pull_request:
   push:
     branches: [main]
+permissions:
+  contents: read
 jobs:
   actionlint:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: raven-actions/actionlint@v2
+
+  shellcheck:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck -S warning bin/factory-new-repo bin/test-factory-new-repo
+
+  scaffold-guard:
+    # bin/factory-new-repo's ref guard is the only thing standing between a typo and a
+    # repo whose security scan resolves to nothing, so it gets tested on every PR.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./bin/test-factory-new-repo
+        env:
+          GH_TOKEN: ${{ github.token }}
