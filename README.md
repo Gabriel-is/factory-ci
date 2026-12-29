@@ -171,7 +171,19 @@ Public repos also get real GitHub protection on `main` (set by hand per repo, no
 
 **Tags are immutable snapshots. They are never moved.** Callers pin an exact tag — currently `@v1.1` — and a new release gets a new tag.
 
-This replaces an earlier "the `v1` tag moves forward" policy, which caused a silent outage: `security.yml` was added after `v1` was cut and the tag was never moved, so every caller pinning `@v1` got a security job that GitHub resolved to nothing. It ended in about a second with no log, which reads as green at a glance. A ref that is missing a workflow fails *open*, so a moving tag that nobody remembers to move is invisible; a stale exact pin is at least auditable:
+This replaces an earlier "the `v1` tag moves forward" policy, which caused a silent outage: `security.yml` was added after `v1` was cut and the tag was never moved, so every caller pinning `@v1` got a security job that GitHub could not resolve.
+
+**What that looks like, precisely, because it is not what you would expect.** Measured on the last repo it happened to:
+
+| | dead ref (`@v1`) | working ref (`@v1.1`) |
+| --- | --- | --- |
+| Actions tab | one red entry, named after the raw file path rather than the workflow's `name:` | `security`, green |
+| jobs | 0 | 1, 16 steps |
+| duration | 0s (`created_at` == `updated_at`) | ~26s |
+| log | `log not found` | ~645 lines, with a scan result table |
+| **check run on the commit** | **none** | `security / security` |
+
+The red entry in the Actions tab is the only hint, and nobody looks there. The part that bites is the last row: **no check run is created at all**, so the commit, the PR's check list and `bin/factory-merge`'s gate never see a security check — and a gate that requires "every check that exists is green" is satisfied by a check that does not exist. It fails *open*. A moving tag that nobody remembers to move is therefore invisible, whereas a stale exact pin is at least auditable:
 
 ```
 gh api repos/<owner>/<repo>/contents/.github/workflows/security.yml \
@@ -179,6 +191,8 @@ gh api repos/<owner>/<repo>/contents/.github/workflows/security.yml \
 ```
 
 `bin/factory-new-repo` defaults to the current tag and refuses to scaffold a ref that does not carry the workflows it is about to reference.
+
+**Known gap:** that guard only covers repos born from the scaffolder. A hand-written workflow, or a bad edit to an existing one, still produces a missing check that the merge gate accepts, because the gate does not require a security check to exist — it only requires that the checks which do exist are green. Closing it means asserting a `security*` check on the head commit in `bin/factory-merge`. Until then, the audit loop above is the backstop.
 
 | tag | contains |
 | --- | --- |
