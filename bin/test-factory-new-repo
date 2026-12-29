@@ -17,18 +17,27 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 PASS=0 FAIL=0
 
-# refutes <name> <repo-dir-name> <args...> — guard must refuse and create no directory.
+# refutes <name> <repo-dir-name> <expected-message-substring> <args...>
+# Guard must refuse, create no directory, and refuse for the stated reason. Matching the
+# message matters: without it a guard that degraded into blanket-refusing everything
+# (or into "could not verify") would still report ok on every case below.
 refutes() {
-  local name="$1" dir="$2"; shift 2
+  local name="$1" dir="$2" want="$3"; shift 3
   local out rc
   out="$("$HELPER" "$dir" --dir "$TMP" "$@" 2>&1)"; rc=$?
-  if [ "$rc" -ne 0 ] && [ ! -d "$TMP/$dir" ]; then
-    PASS=$((PASS + 1)); echo "ok   $name"
-  else
-    FAIL=$((FAIL + 1))
-    echo "FAIL $name (exit $rc, dir $([ -d "$TMP/$dir" ] && echo created || echo absent))"
-    echo "     $out" | head -2
+  if [ "$rc" -eq 0 ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL $name (exit 0, expected refusal)"; return
   fi
+  if [ -d "$TMP/$dir" ]; then
+    FAIL=$((FAIL + 1)); echo "FAIL $name (refused but created $dir)"; return
+  fi
+  if ! grep -qF -- "$want" <<<"$out"; then
+    FAIL=$((FAIL + 1))
+    echo "FAIL $name (refused for the wrong reason; wanted: $want)"
+    echo "$out" | head -2 | sed 's/^/     /'
+    return
+  fi
+  PASS=$((PASS + 1)); echo "ok   $name"
 }
 
 # scaffolds <name> <repo-dir-name> <expected-ref> <args...> — must succeed and pin
@@ -54,22 +63,31 @@ scaffolds() {
 }
 
 # v1 predates security.yml. This is the original bug: it must never scaffold.
-refutes "refuses v1 (has no security.yml)"        g-v1     --ci-ref v1
+refutes "refuses v1 (has no security.yml)"        g-v1    \
+        "has no .github/workflows/security.yml"           --ci-ref v1
 # Empty ref made the contents query fall through to the default branch and pass.
-refutes "refuses empty --ci-ref"                  g-empty  --ci-ref ""
+refutes "refuses empty --ci-ref"                  g-empty \
+        "--ci-ref must not be empty"                      --ci-ref ""
 # `&` split the query string, so the ref checked was not the ref written.
-refutes "refuses --ci-ref with a query separator" g-amp    --ci-ref 'v1.1&x=1'
-refutes "refuses --ci-ref with a space"           g-space  --ci-ref 'v1.1 x'
-refutes "refuses a ref that does not exist"       g-nope   --ci-ref no-such-ref-xyz
-refutes "refuses an unknown --lang"               g-lang   --lang cobol
+refutes "refuses --ci-ref with a query separator" g-amp   \
+        "--ci-ref must match"                             --ci-ref 'v1.1&x=1'
+refutes "refuses --ci-ref with a space"           g-space \
+        "--ci-ref must match"                             --ci-ref 'v1.1 x'
+refutes "refuses a ref that does not exist"       g-nope  \
+        "has no ref"                                      --ci-ref no-such-ref-xyz
+refutes "refuses an unknown --lang"               g-lang  \
+        "unknown --lang"                                  --lang cobol
 
 scaffolds "default ref pins security.yml"      s-default v1.1
 scaffolds "--lang rust pins both workflows"    s-rust    v1.1 --lang rust
 scaffolds "--lang node maps to ts.yml"         s-node    v1.1 --lang node
 
 # The scan must not be scaffolded onto a self-hosted runner for a public repo: a fork's
-# PR would run its code on the Mini.
-if grep -q 'self-hosted' "$TMP/s-default/.github/workflows/security.yml"; then
+# PR would run its code on the Mini. Guarded on the file existing, so a failure to
+# scaffold above cannot make this report ok.
+if [ ! -f "$TMP/s-default/.github/workflows/security.yml" ]; then
+  FAIL=$((FAIL + 1)); echo "FAIL runner check: s-default/.github/workflows/security.yml missing"
+elif grep -q 'self-hosted' "$TMP/s-default/.github/workflows/security.yml"; then
   FAIL=$((FAIL + 1)); echo "FAIL public repo scaffolded onto a self-hosted runner"
 else
   PASS=$((PASS + 1)); echo "ok   public repo uses a hosted runner"
