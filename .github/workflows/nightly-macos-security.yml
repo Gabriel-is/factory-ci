@@ -26,6 +26,11 @@ on:
 permissions:
   contents: read
 
+# A manual run overlapping the cron would otherwise post two comments on the same issue.
+concurrency:
+  group: nightly-macos-security
+  cancel-in-progress: false
+
 jobs:
   security-macos:
     # Exercises the darwin_arm64 binaries and the shasum path used on the self-hosted Mini.
@@ -39,7 +44,11 @@ jobs:
 
   notify:
     needs: security-macos
-    # 'always()' so a cancelled job (no runner) still notifies; that is the whole point.
+    # 'always()' so a cancelled job still notifies; that is the whole point. Measured on the
+    # run this workflow exists because of (52576964969): the JOB concluded 'cancelled' with 0
+    # steps while the RUN concluded 'failure' and the sibling Linux job succeeded. So the
+    # no-runner mode is a job-level cancel, which 'always()' does fire on. GitHub skips
+    # downstream jobs when a whole RUN is cancelled; that mode would still go unreported.
     if: ${{ always() && needs.security-macos.result != 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -56,6 +65,9 @@ jobs:
           set -euo pipefail
           LABEL=nightly-security
           TITLE="Nightly macOS security scan did not pass"
+          # Best effort. If the label cannot be created, we still notify: the issue list below
+          # filters client-side, so an unknown label does not abort the job under 'set -e',
+          # and 'issue create' retries without the label. No notification is worse than no label.
           gh label create "$LABEL" -R "$REPO" --color B60205 \
             --description "A nightly security scan did not pass" >/dev/null 2>&1 || true
           BODY="$RUNNER_TEMP/nightly-issue.md"
@@ -75,11 +87,12 @@ jobs:
 
           Triage, then close this issue. The next failing night reopens the record.
           EOF
-          NUM="$(gh issue list -R "$REPO" --state open --label "$LABEL" --limit 1 \
-                   --json number --jq '.[0].number // empty')"
+          NUM="$(gh issue list -R "$REPO" --state open --limit 100 --json number,labels \
+                   --jq "[.[] | select(.labels | any(.name == \"$LABEL\"))] | .[0].number // empty")"
           if [ -n "$NUM" ]; then
             gh issue comment "$NUM" -R "$REPO" --body-file "$BODY"
             echo "updated existing issue #$NUM"
-          else
-            gh issue create -R "$REPO" --title "$TITLE" --label "$LABEL" --body-file "$BODY"
+          elif ! gh issue create -R "$REPO" --title "$TITLE" --label "$LABEL" --body-file "$BODY"; then
+            echo "::warning::could not apply the $LABEL label; opening the issue without it"
+            gh issue create -R "$REPO" --title "$TITLE" --body-file "$BODY"
           fi
