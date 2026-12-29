@@ -10,6 +10,8 @@ Reusable GitHub Actions workflows for the "dark factory": every change runs the 
 | `swift.yml` | `xcodebuild test` on an iOS simulator, or `swift test` |
 | `security.yml` | gitleaks (secrets), osv-scanner (Cargo/npm/pip/Go deps), cargo-audit + npm audit (reports), semgrep `p/default` |
 
+This repo also runs `security.yml` on itself: `self-security.yml` on every PR (Linux), and `nightly-macos-security.yml` nightly (macOS — see [below](#macos-coverage-is-nightly-not-per-pr-deliberate-2026-12-29)).
+
 ## New repos born ready: `bin/factory-new-repo`
 
 Create a repo that is public-ready from commit 1 — noreply identity, AGPL-3.0 LICENSE, a README written for strangers, a sane `.gitignore`, and the `security.yml` scan (plus `ci.yml` for a known language) all in the first commit:
@@ -75,6 +77,48 @@ jobs:
 - **Nightly / manual** runs scan everything (all history for secrets) and report only: the job summary and a `security-report` artifact (locations and counts, never secret values). The Aegis security role reads them.
 - Tools are pinned binaries verified by SHA-256, downloaded into the runner's temp dir and deleted after the run, so nothing accumulates on the self-hosted Mini.
 - False positives: `.gitleaksignore` (finding fingerprint), `# nosemgrep: <rule-id>` with a reason, or `osv-scanner.toml` `[[IgnoredVulns]]` with a reason and `ignoreUntil`.
+
+### macOS coverage is nightly, not per-PR (deliberate, 2026-12-29)
+
+This repo scans itself (`self-security.yml`). It used to do that twice per PR, on Linux and on
+macOS. The macOS leg now runs on a nightly schedule only, in `nightly-macos-security.yml`.
+
+**Why.** GitHub's free macOS pool would not give that job a runner. On PR #8 the
+`security-macos / security` check was cancelled twice with **no runner assigned and zero
+steps** (15m2s and 15m1s, measured 2026-12-29). `factory-merge` rule 2 reads a cancelled check
+as red, so *no* factory-ci PR could merge — including the gate hardening in #9. Retrying is
+free but may never land; paying for macOS capacity is a money call. Gabe chose nightly-only
+(Aegis decision 8).
+
+**What this costs, plainly.** A problem that only shows up on macOS — the `darwin_arm64`
+gitleaks/osv/cargo-audit binaries, the `shasum` fallback where Linux has `sha256sum`, anything
+else platform-shaped — is now caught up to ~24 h *after* a change reaches `main`, instead of
+before it merges. That is a real reduction in pre-merge checking, chosen knowingly, not an
+accident. It is not a reduction in *findings* coverage: the scanners read the same files and
+the same rules on both platforms, so secrets, dependency vulnerabilities and semgrep findings
+are still caught pre-merge by the Linux leg. What moved to nightly is confidence that the
+darwin toolchain itself still works — which matters because private repos run this scan on the
+self-hosted Mac mini.
+
+**What did not change.** The Linux leg still runs on every PR and every push to `main`, and its
+`security / security` check is what satisfies gate rule 3 here. Removing it would reopen the
+fail-open hole #9 closed.
+
+**How a bad night reaches a human.** `nightly-macos-security.yml` runs with `fail-full: true`,
+so findings fail the run rather than being filed as a report; a `notify` job then opens — or
+comments on — a GitHub issue labelled `nightly-security`, which notifies the repo owner. It
+fires on `cancelled` too, so "GitHub never gave us a runner" is reported as "the scan did not
+happen", not as silence. A scheduled job whose only output is a red square in a tab nobody
+opens is not a security control.
+
+Revisit if free macOS capacity recovers or the repo starts paying for runners: put the job back
+in `self-security.yml` and the per-PR check returns with no other change.
+
+One thing to know about moving a check to a schedule: GitHub **disables a scheduled workflow
+after 60 days with no repo activity**, and says so only by email. A nightly that has quietly
+stopped existing looks exactly like a nightly that keeps passing. If factory-ci goes quiet for
+two months, check that `nightly-macos-security` is still enabled
+(`gh workflow list -R Gabriel-is/factory-ci`).
 
 ## The merge gate (`factory-merge`)
 

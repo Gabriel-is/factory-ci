@@ -1,4 +1,7 @@
 # Runs this repo's own reusable security workflow on itself, so changes to it are tested on their PR.
+# This is the Linux leg, and the check it attaches ('security / security') is what satisfies
+# bin/factory-merge rule 3 on every PR here. Do not rename the job without reading that rule.
+# The macOS leg moved to nightly-macos-security.yml; see the README for why and what it costs.
 name: self-security
 on:
   pull_request:
@@ -12,8 +15,3 @@ permissions:
 jobs:
   security:
     uses: ./.github/workflows/security.yml
-  security-macos:
-    # Exercises the darwin_arm64 binaries and shasum path used on the self-hosted Mini.
-    uses: ./.github/workflows/security.yml
-    with:
-      runs-on: '"macos-latest"'

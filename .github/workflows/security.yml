@@ -11,7 +11,9 @@
 # - schedule / workflow_dispatch: full scan (all history for secrets, every
 #   lockfile, all code). Reports only, unless fail-full is true. The job summary
 #   and the `security-report` artifact (counts and locations, never secret values)
-#   are what the Aegis security role reads each morning.
+#   are what the Aegis security role reads each morning. A scanner that could not run
+#   is reported in every mode: it blocks when fail-full and fail-on-scanner-error are
+#   both on, and warns otherwise. A silent clean scan may just be a blind one.
 # - Any other event (merge_group, pull_request_target) is treated as a full,
 #   report-only scan.
 # - Advisories with no CVSS score count as non-critical (osv-fail-cvss can't see
@@ -326,7 +328,11 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f: f.write("\n".join(L) + "\n")
           print("\n".join(L))
           should_fail = (gating and os.environ["FAIL_ON"] == "true") or (not gating and os.environ["FAIL_FULL"] == "true")
-          if errors and gating:
+          # Scanner errors are reported in EVERY mode. They used to be checked only when
+          # gating, so a full scan whose scanner errored at runtime concluded success with
+          # zero findings and said nothing -- the exact "clean night" that is really a blind
+          # night. With fail-full and fail-on-scanner-error both on, it now blocks instead.
+          if errors:
               if os.environ["FAIL_SCANNER"] == "true" and should_fail:
                   blockers.append(f"scanner(s) could not run: {', '.join(errors)} (fail closed; rerun the job)")
               else:
