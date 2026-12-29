@@ -1,0 +1,85 @@
+# The macOS leg of this repo's own security scan. Nightly, not on every PR.
+#
+# Why it moved: GitHub's free macOS pool would not give this job a runner. On PR #8 the
+# 'security-macos / security' check was cancelled twice with no runner assigned and zero
+# steps (15m2s and 15m1s, measured 2026-12-29). bin/factory-merge rule 2 reads a cancelled
+# check as red, so no factory-ci PR could merge at all. Gabe's call (Aegis decision 8).
+#
+# What still gates a PR: the Linux leg in self-security.yml, whose 'security / security'
+# check is what bin/factory-merge rule 3 requires. Nothing here is on the PR path.
+#
+# What it costs: a macOS-only problem now surfaces here, up to ~24 h after a merge, instead
+# of before it. See the README section "macOS coverage is nightly, not per-PR".
+#
+# Why it is not theatre: findings fail the run (fail-full), and the notify job below turns
+# any non-success - including the cancelled-with-no-runner mode this file exists because of
+# - into a GitHub issue, which notifies the repo owner. A red square in a tab nobody opens
+# is not a security control.
+name: nightly-macos-security
+
+on:
+  schedule:
+    # 09:41 UTC, offset from self-security.yml's 09:17 so the two do not contend for runners.
+    - cron: "41 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security-macos:
+    # Exercises the darwin_arm64 binaries and the shasum path used on the self-hosted Mini.
+    # A broken darwin toolchain here means the scan silently stops working for private repos.
+    uses: ./.github/workflows/security.yml
+    with:
+      runs-on: '"macos-latest"'
+      # Full scans are report-only by default. A report nobody is paged about is the thing
+      # this workflow is trying not to be, so findings fail the run and notify opens an issue.
+      fail-full: true
+
+  notify:
+    needs: security-macos
+    # 'always()' so a cancelled job (no runner) still notifies; that is the whole point.
+    if: ${{ always() && needs.security-macos.result != 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: open or update the nightly macOS scan issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RESULT: ${{ needs.security-macos.result }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          LABEL=nightly-security
+          TITLE="Nightly macOS security scan did not pass"
+          gh label create "$LABEL" -R "$REPO" --color B60205 \
+            --description "A nightly security scan did not pass" >/dev/null 2>&1 || true
+          BODY="$RUNNER_TEMP/nightly-issue.md"
+          cat > "$BODY" <<EOF
+          The nightly macOS security scan concluded **$RESULT**.
+
+          Run: $RUN_URL
+
+          - **cancelled** with no steps almost always means GitHub's free macOS pool never
+            assigned a runner. The scan did not happen; it did not pass.
+          - **failure** means the scan found something (secret, critical dependency vuln, or
+            a semgrep ERROR), or a scanner could not run. The run's job summary and the
+            'security-report' artifact have the details.
+
+          This leg is nightly, not per-PR, so a macOS-only problem can already be on \`main\`.
+          The Linux leg still runs on every PR and still gates merges.
+
+          Triage, then close this issue. The next failing night reopens the record.
+          EOF
+          NUM="$(gh issue list -R "$REPO" --state open --label "$LABEL" --limit 1 \
+                   --json number --jq '.[0].number // empty')"
+          if [ -n "$NUM" ]; then
+            gh issue comment "$NUM" -R "$REPO" --body-file "$BODY"
+            echo "updated existing issue #$NUM"
+          else
+            gh issue create -R "$REPO" --title "$TITLE" --label "$LABEL" --body-file "$BODY"
+          fi
