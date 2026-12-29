@@ -8,44 +8,167 @@ It squash-merges a PR only when ALL of these hold:
   2. The head commit has at least one check run, every check run has finished, and each
      one concluded success, skipped or neutral (no failure, cancel, timeout, or pending).
      Legacy commit statuses, if any, must all be success.
-  3. The PR carries a factory review comment for the CURRENT head commit with verdict PASS,
+  3. The head commit carries a SECURITY SCAN check run that actually succeeded (see
+     `is_security_check`). Rule 2 only punishes a check that exists and is red; a scan
+     that never ran attaches no check run at all, which rule 2 reads as nothing to
+     complain about. So presence is asserted separately, and `skipped`/`neutral` do not
+     count. Override per-merge with --allow-missing-security-scan '<reason>'; that waives
+     absence only, never a security check that exists and is not green.
+  4. The PR carries a factory review comment for the CURRENT head commit with verdict PASS,
      written by a trusted login (the repo owner, plus FACTORY_REVIEWERS=login1,login2).
      Marker comments from anyone else are ignored.
      The comment is posted by `factory-merge review` after a fresh-context reviewer
      (a separate subagent that saw only the diff) passed it. A new push makes the
      review stale. A FAIL verdict on the head commit blocks the merge.
 
+The gate fails CLOSED: if any part of it cannot be determined (gh failure, rate limit,
+an API payload of an unexpected shape) the merge is refused and the reason is printed.
+A gate that passes because it errored is the same bug as a gate that passes because a
+check was absent.
+
 Usage:
-  factory-merge check  <owner/repo> <pr>                 # report only, exit 0 if mergeable
-  factory-merge merge  <owner/repo> <pr>                 # check, then squash-merge
+  factory-merge check  <owner/repo> <pr> [--allow-missing-security-scan '<reason>']
+  factory-merge merge  <owner/repo> <pr> [--allow-missing-security-scan '<reason>']
   factory-merge review <owner/repo> <pr> PASS|FAIL <notes-file|->   # post the review comment
 
-Exit codes: 0 ok, 1 refused (gate not met), 2 usage or API error.
+Exit codes: 0 ok, 1 refused (gate not met, or not determinable), 2 usage error.
 """
 import json
 import os
+import re
 import subprocess
 import sys
 
 MARKER = "<!-- factory-review -->"
+OVERRIDE_MARKER = "<!-- factory-security-override -->"
 OK_CONCLUSIONS = {"success", "skipped", "neutral"}
+OVERRIDE_FLAG = "--allow-missing-security-scan"
+MIN_OVERRIDE_REASON = 10
+
+# A check run belongs to the security scan when any '/'-separated segment of its name is
+# `security`, or starts with `security` followed by a separator. GitHub names a reusable
+# workflow's check `<caller job> / <called job>`, so the real scan shows up as
+# `security / security`, and a per-platform caller as `security-macos / security`; a repo
+# that inlines the job instead gets a bare `security`. Matching on a whole segment (rather
+# than a substring of the name) keeps `CodeQL`, `frontend-security-docs`, `test-security`
+# and `insecurity` from satisfying the requirement. A segment that looks like a workflow
+# FILE is excluded: `.github/workflows/security.yml` is the run name GitHub invents for the
+# dead-ref failure mode this rule exists to catch, and it must never satisfy the rule.
+SECURITY_SEGMENT = re.compile(r"^security([-_. ].*)?$")
+WORKFLOW_FILE = re.compile(r"\.ya?ml$")
+
+
+class GateUndetermined(Exception):
+    """The gate could not be evaluated. Always refuses; never treated as a pass."""
 
 
 def gh(*args, input=None):
     r = subprocess.run(["gh", *args], capture_output=True, text=True, input=input)
     if r.returncode != 0:
-        sys.stderr.write(f"gh {' '.join(args)} failed:\n{r.stderr}")
-        sys.exit(2)
+        raise GateUndetermined(f"gh {' '.join(args)} failed (exit {r.returncode}): "
+                               f"{r.stderr.strip().splitlines()[-1] if r.stderr.strip() else 'no stderr'}")
     return r.stdout
 
 
 def gh_json(*args):
-    return json.loads(gh(*args) or "null")
+    out = gh(*args)
+    try:
+        return json.loads(out or "null")
+    except json.JSONDecodeError as e:
+        raise GateUndetermined(f"gh {' '.join(args)} returned unparseable JSON: {e}")
 
 
 def paged(path):
-    out = gh("api", "--paginate", "--slurp", path)
-    return json.loads(out)
+    out = gh_json("api", "--paginate", "--slurp", path)
+    if not isinstance(out, list):
+        raise GateUndetermined(
+            f"{path} returned {type(out).__name__}, expected a list of pages")
+    return out
+
+
+def need(value, kind, what):
+    """Return value if it is `kind`, else refuse. Shape errors must not be tracebacks."""
+    if not isinstance(value, kind) or value is True or value is False:
+        raise GateUndetermined(
+            f"{what} is {type(value).__name__} ({value!r:.60}), expected "
+            f"{getattr(kind, '__name__', kind)}")
+    return value
+
+
+def need_key(obj, key, kind, what):
+    need(obj, dict, what)
+    if key not in obj:
+        raise GateUndetermined(f"{what} has no '{key}'")
+    return need(obj[key], kind, f"{what}.{key}")
+
+
+def is_security_check(name):
+    """True when a check run's name marks it as the security scan. See SECURITY_SEGMENT."""
+    if not isinstance(name, str):
+        return False
+    segs = [s.strip().lower() for s in name.split("/")]
+    return any(SECURITY_SEGMENT.match(s) and not WORKFLOW_FILE.search(s) for s in segs)
+
+
+def latest_check_runs(pages):
+    """Collapse paginated check-run responses to the newest run per check name.
+
+    Raises GateUndetermined on anything that is not the shape we expect, rather than
+    silently reading it as "no checks" — "no checks" is indistinguishable from "we could
+    not tell", and only one of those is safe to merge on.
+    """
+    if not isinstance(pages, list):
+        raise GateUndetermined(
+            f"check-runs response is {type(pages).__name__}, expected a list of pages")
+    latest = {}
+    for page in pages:
+        if not isinstance(page, dict):
+            raise GateUndetermined(
+                f"a check-runs page is {type(page).__name__}, expected an object")
+        if "check_runs" not in page:
+            raise GateUndetermined("a check-runs page has no 'check_runs' key")
+        runs = page["check_runs"]
+        if not isinstance(runs, list):
+            raise GateUndetermined(
+                f"'check_runs' is {type(runs).__name__}, expected a list")
+        for r in runs:
+            if not isinstance(r, dict):
+                raise GateUndetermined(
+                    f"a check run is {type(r).__name__}, expected an object")
+            if not isinstance(r.get("name"), str) or not isinstance(r.get("status"), str):
+                raise GateUndetermined("a check run has no usable 'name'/'status'")
+            if not isinstance(r.get("id"), int):
+                raise GateUndetermined(f"check run '{r['name']}' has no usable 'id'")
+            k = r["name"]
+            if k not in latest or r["id"] > latest[k]["id"]:
+                latest[k] = r
+    return latest
+
+
+def security_reasons(latest, sha, override_reason):
+    """(reasons, notes, overridden) for the security-scan requirement."""
+    found = {n: r for n, r in latest.items() if is_security_check(n)}
+    if not found:
+        if override_reason:
+            return [], [], True
+        return [
+            f"no security scan check on head commit {sha[:12]} — nothing named 'security' "
+            f"or 'security-*' (e.g. 'security / security') ran, so there is no scan to pass. "
+            f"A missing check is not a green check. Add .github/workflows/security.yml from "
+            f"factory-ci (bin/factory-new-repo scaffolds it), or re-run with "
+            f"{OVERRIDE_FLAG} '<reason>' to override this explicitly.",
+        ], [], False
+    green = sorted(n for n, r in found.items()
+                   if r.get("status") == "completed" and r.get("conclusion") == "success")
+    if not green:
+        states = ", ".join(f"'{n}' {r.get('conclusion') or r.get('status')}"
+                           for n, r in sorted(found.items()))
+        return [
+            f"no security scan check succeeded on head commit {sha[:12]} ({states}); "
+            f"a skipped, neutral or unfinished scan does not count as having run. "
+            f"{OVERRIDE_FLAG} does not waive this — it waives absence only.",
+        ], [], False
+    return [], [f"security scan ran and passed: {', '.join(green)}"], False
 
 
 def trusted_reviewers(repo):
@@ -60,56 +183,25 @@ def trusted_reviewers(repo):
 
 
 def pr_info(repo, pr):
-    return gh_json("pr", "view", str(pr), "-R", repo, "--json",
+    info = gh_json("pr", "view", str(pr), "-R", repo, "--json",
                    "state,isDraft,mergeable,headRefOid,baseRefName,title,url")
+    need(info, dict, f"{repo}#{pr} pr view response")
+    for k in ("state", "mergeable", "headRefOid", "baseRefName", "title", "url"):
+        need_key(info, k, str, f"{repo}#{pr}")
+    if not isinstance(info.get("isDraft"), bool):
+        raise GateUndetermined(f"{repo}#{pr}.isDraft is not a boolean")
+    if len(info["headRefOid"]) < 7:
+        raise GateUndetermined(f"{repo}#{pr}.headRefOid is not a commit sha")
+    return info
 
 
-def evaluate(repo, pr):
-    """Return (ok, sha, reasons, notes)."""
+def review_reasons(repo, pr, sha):
+    """(reasons, notes) for the fresh-context review requirement."""
     reasons, notes = [], []
-    info = pr_info(repo, pr)
-    sha = info["headRefOid"]
-    default = gh_json("repo", "view", repo, "--json", "defaultBranchRef")["defaultBranchRef"]["name"]
-
-    if info["state"] != "OPEN":
-        reasons.append(f"PR is {info['state']}, not OPEN")
-    if info["isDraft"]:
-        reasons.append("PR is a draft")
-    if info["baseRefName"] != default:
-        reasons.append(f"base is {info['baseRefName']}, not the default branch {default}")
-    if info["mergeable"] == "CONFLICTING":
-        reasons.append("PR has merge conflicts")
-    elif info["mergeable"] != "MERGEABLE":
-        reasons.append(f"mergeability is {info['mergeable']} (GitHub still computing? retry)")
-
-    # 2. checks on the head commit
-    pages = paged(f"repos/{repo}/commits/{sha}/check-runs?per_page=100")
-    runs = [r for p in pages for r in p.get("check_runs", [])]
-    # keep only the latest run per check name (re-runs supersede older attempts)
-    latest = {}
-    for r in runs:
-        k = r["name"]
-        if k not in latest or r["id"] > latest[k]["id"]:
-            latest[k] = r
-    if not latest:
-        reasons.append("no check runs on the head commit (CI did not run)")
-    for name, r in sorted(latest.items()):
-        if r["status"] != "completed":
-            reasons.append(f"check '{name}' is {r['status']}")
-        elif r["conclusion"] not in OK_CONCLUSIONS:
-            reasons.append(f"check '{name}' concluded {r['conclusion']}")
-        else:
-            notes.append(f"check '{name}': {r['conclusion']}")
-    if latest and all(r.get("conclusion") == "skipped" for r in latest.values()):
-        reasons.append("every check was skipped; nothing actually ran")
-
-    status = gh_json("api", f"repos/{repo}/commits/{sha}/status")
-    for s in status.get("statuses", []):
-        if s["state"] != "success":
-            reasons.append(f"status '{s['context']}' is {s['state']}")
-
-    # 3. fresh-context review comment for this head commit
-    comments = [c for p in paged(f"repos/{repo}/issues/{pr}/comments?per_page=100") for c in p]
+    comments = []
+    for p in paged(f"repos/{repo}/issues/{pr}/comments?per_page=100"):
+        for c in need(p, list, f"{repo}#{pr} comments page"):
+            comments.append(need(c, dict, f"{repo}#{pr} comment"))
     trusted = trusted_reviewers(repo)
     reviews = []
     for c in comments:
@@ -141,26 +233,123 @@ def evaluate(repo, pr):
             reasons.append(f"latest factory review verdict is '{verdicts[-1]}', not PASS")
         else:
             notes.append("factory review: PASS for head commit")
+    return reasons, notes
 
-    return (not reasons), sha, reasons, notes, info
+
+def evaluate(repo, pr, override_reason=None):
+    """Return (ok, sha, reasons, notes, info, overridden)."""
+    reasons, notes = [], []
+    info = pr_info(repo, pr)
+    sha = info["headRefOid"]
+    default = need_key(
+        need_key(gh_json("repo", "view", repo, "--json", "defaultBranchRef"),
+                 "defaultBranchRef", dict, f"{repo} repo view response"),
+        "name", str, f"{repo}.defaultBranchRef")
+
+    if info["state"] != "OPEN":
+        reasons.append(f"PR is {info['state']}, not OPEN")
+    if info["isDraft"]:
+        reasons.append("PR is a draft")
+    if info["baseRefName"] != default:
+        reasons.append(f"base is {info['baseRefName']}, not the default branch {default}")
+    if info["mergeable"] == "CONFLICTING":
+        reasons.append("PR has merge conflicts")
+    elif info["mergeable"] != "MERGEABLE":
+        reasons.append(f"mergeability is {info['mergeable']} (GitHub still computing? retry)")
+
+    # 2. checks on the head commit
+    latest = latest_check_runs(paged(f"repos/{repo}/commits/{sha}/check-runs?per_page=100"))
+    if not latest:
+        reasons.append("no check runs on the head commit (CI did not run)")
+    for name, r in sorted(latest.items()):
+        if r["status"] != "completed":
+            reasons.append(f"check '{name}' is {r['status']}")
+        elif r["conclusion"] not in OK_CONCLUSIONS:
+            reasons.append(f"check '{name}' concluded {r['conclusion']}")
+        else:
+            notes.append(f"check '{name}': {r['conclusion']}")
+    if latest and all(r.get("conclusion") == "skipped" for r in latest.values()):
+        reasons.append("every check was skipped; nothing actually ran")
+
+    status = need(gh_json("api", f"repos/{repo}/commits/{sha}/status"), dict,
+                  f"{repo}@{sha[:12]} combined status")
+    for s in need(status.get("statuses", []), list, f"{repo}@{sha[:12]} statuses"):
+        state = need_key(s, "state", str, "a commit status")
+        if state != "success":
+            reasons.append(f"status '{need_key(s, 'context', str, 'a commit status')}' "
+                           f"is {state}")
+
+    # 3. the security scan must be present AND green, not merely not-red
+    sec_reasons, sec_notes, overridden = security_reasons(latest, sha, override_reason)
+    reasons += sec_reasons
+    notes += sec_notes
+
+    # 4. fresh-context review comment for this head commit
+    rev_reasons, rev_notes = review_reasons(repo, pr, sha)
+    reasons += rev_reasons
+    notes += rev_notes
+
+    return (not reasons), sha, reasons, notes, info, overridden
 
 
-def cmd_check(repo, pr, do_merge):
-    ok, sha, reasons, notes, info = evaluate(repo, pr)
+def override_banner(sha, reason):
+    return [
+        "SECURITY SCAN OVERRIDE: no security scan check on head commit "
+        f"{sha[:12]}; merging without one.",
+        f"SECURITY SCAN OVERRIDE: reason: {reason}",
+        f"SECURITY SCAN OVERRIDE: requested on the command line with {OVERRIDE_FLAG}.",
+    ]
+
+
+def cmd_check(repo, pr, do_merge, override_reason=None):
+    try:
+        ok, sha, reasons, notes, info, overridden = evaluate(repo, pr, override_reason)
+    except GateUndetermined as e:
+        print(f"REFUSED: the gate could not be determined, so it fails closed: {e}")
+        return 1
     print(f"{info['url']}  head {sha[:12]}  {info['title']}")
     for n in notes:
         print(f"  ok   {n}")
+    if overridden:
+        for line in override_banner(sha, override_reason):
+            print(f"  !!   {line}")
     for r in reasons:
         print(f"  NO   {r}")
     if not ok:
         print("REFUSED: gate not met.")
         return 1
     if not do_merge:
-        print("GATE OK (check only).")
+        print("GATE OK (check only)."
+              + (" SECURITY SCAN OVERRIDDEN." if overridden else ""))
         return 0
-    gh("pr", "merge", str(pr), "-R", repo, "--squash", "--delete-branch",
-       "--match-head-commit", sha)
-    print(f"MERGED {info['url']} (squash, head {sha[:12]})")
+    if overridden:
+        # Durable record: the terminal scrollback is not the log. The PR itself says a
+        # merge happened with no security scan, and why.
+        # Posted BEFORE the merge, so the record survives a merge that is interrupted.
+        # Worded so it is true either way: if `gh pr merge` then fails (exit 2) this
+        # comment sits on a PR that did not merge, and must not claim otherwise.
+        body = (f"{OVERRIDE_MARKER}\n### Security scan override\n\n"
+                f"`factory-merge` is merging this PR with **no security scan check** on "
+                f"head commit `{sha}`. If the PR is not merged, the merge call failed "
+                f"after this comment was posted.\n\n"
+                f"Reason given: {override_reason}\n\n"
+                f"Requested with `{OVERRIDE_FLAG}`. Fix: add "
+                f"`.github/workflows/security.yml` from `Gabriel-is/factory-ci`.\n")
+        try:
+            gh("pr", "comment", str(pr), "-R", repo, "--body-file", "-", input=body)
+        except GateUndetermined as e:
+            # No durable record means no override. Refuse rather than merge quietly.
+            print(f"REFUSED: could not post the security-scan override comment, so the "
+                  f"override would leave no record: {e}")
+            return 1
+    try:
+        gh("pr", "merge", str(pr), "-R", repo, "--squash", "--delete-branch",
+           "--match-head-commit", sha)
+    except GateUndetermined as e:
+        print(f"GATE OK but the merge call failed: {e}", file=sys.stderr)
+        return 2
+    print(f"MERGED {info['url']} (squash, head {sha[:12]})"
+          + (f" -- SECURITY SCAN OVERRIDDEN: {override_reason}" if overridden else ""))
     return 0
 
 
@@ -178,7 +367,32 @@ def cmd_review(repo, pr, verdict, notes_path):
     return 0
 
 
+def parse_override(argv):
+    """(reason, rest, error) — pull --allow-missing-security-scan out of argv."""
+    reason, rest = None, []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a == OVERRIDE_FLAG:
+            if i + 1 >= len(argv):
+                return None, rest, f"{OVERRIDE_FLAG} needs a reason"
+            reason, i = argv[i + 1], i + 2
+        elif a.startswith(OVERRIDE_FLAG + "="):
+            reason, i = a.split("=", 1)[1], i + 1
+        else:
+            rest.append(a)
+            i += 1
+    if reason is not None and len(reason.strip()) < MIN_OVERRIDE_REASON:
+        return None, rest, (f"{OVERRIDE_FLAG} needs a real reason of at least "
+                            f"{MIN_OVERRIDE_REASON} characters, not {reason.strip()!r}")
+    return (reason.strip() if reason else None), rest, None
+
+
 def main(argv):
+    reason, argv, err = parse_override(argv)
+    if err:
+        print(err, file=sys.stderr)
+        return 2
     if len(argv) < 3:
         print(__doc__)
         return 2
@@ -186,12 +400,21 @@ def main(argv):
     if "/" not in repo or not pr.isdigit():
         print("usage: factory-merge check|merge|review <owner/repo> <pr> ...", file=sys.stderr)
         return 2
-    if cmd == "check":
-        return cmd_check(repo, pr, False)
-    if cmd == "merge":
-        return cmd_check(repo, pr, True)
+    if cmd in ("check", "merge"):
+        try:
+            return cmd_check(repo, pr, cmd == "merge", reason)
+        except GateUndetermined as e:
+            print(f"REFUSED: {e}")
+            return 1
+    if reason:
+        print(f"{OVERRIDE_FLAG} applies to check/merge only", file=sys.stderr)
+        return 2
     if cmd == "review" and len(argv) == 5:
-        return cmd_review(repo, pr, argv[3], argv[4])
+        try:
+            return cmd_review(repo, pr, argv[3], argv[4])
+        except GateUndetermined as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
     print(__doc__)
     return 2
 

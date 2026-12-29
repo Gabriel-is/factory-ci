@@ -82,13 +82,36 @@ No human reviews code. GitHub Free can't enforce branch protection on private re
 
 1. the PR is open, not a draft, targets the default branch and has no conflicts;
 2. the head commit has at least one check run, all finished, and the latest run of each check is `success`, `skipped` or `neutral` (not all skipped); legacy commit statuses must all be `success`;
-3. a factory review comment names the current head commit with `Verdict: PASS`, and none says FAIL. Only comments by the repo owner (plus logins in `FACTORY_REVIEWERS`, comma-separated; required for org-owned repos) count, and only the first `Verdict:` / `Reviewed-SHA:` lines (the header) are read, so a stranger's comment on a public PR can't pass or block it. The comment is posted with `factory-merge review` after a fresh-context AI reviewer (a separate agent that saw only the diff) has passed the change; the script can't prove that, so it is a process rule (see the skill).
+3. a **security scan check run is present on the head commit and concluded `success`**;
+4. a factory review comment names the current head commit with `Verdict: PASS`, and none says FAIL. Only comments by the repo owner (plus logins in `FACTORY_REVIEWERS`, comma-separated; required for org-owned repos) count, and only the first `Verdict:` / `Reviewed-SHA:` lines (the header) are read, so a stranger's comment on a public PR can't pass or block it. The comment is posted with `factory-merge review` after a fresh-context AI reviewer (a separate agent that saw only the diff) has passed the change; the script can't prove that, so it is a process rule (see the skill).
 
 ```
 factory-merge check  <owner/repo> <pr>
 factory-merge review <owner/repo> <pr> PASS|FAIL <notes-file|->
 factory-merge merge  <owner/repo> <pr>
 ```
+
+### Why rule 3 is separate from rule 2
+
+Rule 2 only punishes a check that exists and is red. A security scan that never ran attaches **no check run to the commit at all** — the dead-ref failure mode above produces a workflow run named after the raw path, with no jobs and no check run — so the PR's check list simply has no security entry, and rule 2 has nothing to complain about. The gate used to fail *open*: a repo with no security scan merged exactly as smoothly as one that passed. Rule 3 asserts presence, so absence is a refusal.
+
+A check run counts as the security scan when any `/`-separated segment of its name is `security`, or starts with `security` followed by `-`, `_`, `.` or a space. GitHub names a reusable workflow's check `<caller job> / <called job>`, so the real scan appears as `security / security`, a per-platform caller as `security-macos / security`, and an inlined job as a bare `security`. Matching a whole segment rather than a substring keeps `CodeQL`, `frontend-security-docs`, `test-security` and `insecurity` from satisfying the rule.
+
+`skipped` and `neutral` do **not** satisfy rule 3, even though rule 2 accepts them: a skipped scan is the same absence wearing a green tick.
+
+**Fail closed.** If any part of the gate can't be determined — `gh` failed, a rate limit, a response of an unexpected shape — the merge is refused and the reason is printed (exit 1). A gate that passes because it errored is the same bug as one that passes because a check was absent.
+
+**Override.** A repo with genuinely nothing to scan can merge with an explicit, logged exception:
+
+```
+factory-merge merge <owner/repo> <pr> --allow-missing-security-scan 'docs-only repo, no code and no dependencies'
+```
+
+The reason is required and must be at least 10 characters. It waives **absence only** — a security check that exists and is not green is never waived. Every use is loud in three places: three `!!   SECURITY SCAN OVERRIDE: ...` lines in the gate output, a `-- SECURITY SCAN OVERRIDDEN: <reason>` suffix on the `MERGED` line, and a durable comment on the PR itself (marker `<!-- factory-security-override -->`) naming the head commit and the reason. If that comment can't be posted, the merge is refused, because an override with no record is a silent skip.
+
+The correct fix for almost every repo is not the override: add `.github/workflows/security.yml` from this repo (`bin/factory-new-repo` scaffolds it).
+
+`bin/test-factory-merge` pins all of this offline, against check-run payloads captured from real commits. It runs on every PR here as the `gate-guard` check.
 
 Public repos also get real GitHub protection on `main` (set by hand per repo, not by this tooling): required checks, no force-push, no deletion, no required human review. `skills/factory-merge/SKILL.md` is the Claude Code skill that drives it.
 

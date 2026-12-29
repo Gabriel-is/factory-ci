@@ -1,0 +1,424 @@
+#!/usr/bin/env python3
+"""Offline tests for factory-merge's security-scan requirement.
+
+Why this exists: rule 2 of the gate ("every check that exists is green") is trivially
+satisfied by a commit with no security check at all. A repo whose security.yml points at
+a ref without the reusable workflow gets a workflow run that attaches NO check run to the
+commit, so the PR's check list simply has no security entry and the gate waves it
+through. Rule 3 asserts presence. These tests pin that, and the ways it must fail closed.
+
+The check-run payloads below are real, captured from the GitHub API on 2026-12-29; each
+fixture names the commit it came from. No network, no gh, no repo state.
+
+Run: ./bin/test-factory-merge
+"""
+import importlib.util
+import pathlib
+import sys
+from importlib.machinery import SourceFileLoader
+
+HERE = pathlib.Path(__file__).resolve().parent
+# bin/factory-merge has no .py suffix, so it needs an explicit source loader.
+spec = importlib.util.spec_from_loader(
+    "factory_merge", SourceFileLoader("factory_merge", str(HERE / "factory-merge")))
+fm = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(fm)
+
+PASS, FAIL = 0, 0
+
+
+def ok(name):
+    global PASS
+    PASS += 1
+    print(f"ok   {name}")
+
+
+def bad(name, detail):
+    global FAIL
+    FAIL += 1
+    print(f"FAIL {name}\n     {detail}")
+
+
+def run(name, status="completed", conclusion="success", rid=None):
+    run.n = getattr(run, "n", 0) + 1
+    return {"id": rid if rid is not None else run.n, "name": name,
+            "status": status, "conclusion": conclusion}
+
+
+def pages(*runs):
+    return [{"total_count": len(runs), "check_runs": list(runs)}]
+
+
+SHA = "a3870f3a17bb3c6f1a2b3c4d5e6f708192a3b4c5"
+
+# --- fixtures: real check-run name sets, captured 2026-12-29 ------------------------
+# Gabriel-is/blast 92ba0c5 — the working ref: the scan ran and attached a check run.
+BLAST_GOOD = pages(run("security / security"), run("blood"))
+# Gabriel-is/blast 5ce8a88 — the dead @v1 ref: the security workflow run existed but
+# attached NO check run to the commit, so only the unrelated job shows up.
+BLAST_DEAD_REF = pages(run("blood", conclusion="cancelled"))
+# Gabriel-is/padmouse#7 head — five green checks, no security workflow in the repo at
+# all. This is the case the gate passed before rule 3: nothing red, nothing to say.
+PADMOUSE = pages(run("licenses"), run("test (ubuntu-latest)"), run("test (windows-latest)"),
+                 run("prototype (ubuntu-latest)"), run("prototype (windows-latest)"))
+# Gabriel-is/factory-ci#8 head — two security callers, one still queued without a runner.
+FACTORY_CI_8 = pages(run("security / security"), run("security-macos / security",
+                                                     status="queued", conclusion=None),
+                     run("CodeQL"), run("actionlint"), run("shellcheck"),
+                     run("scaffold-guard"), run("Analyze (actions)"), run("Analyze (python)"))
+
+# --- 1. the matching rule ------------------------------------------------------------
+MATCHES = [
+    "security",                       # inlined job, no reusable workflow
+    "security / security",            # the real shape: caller job / called job
+    "security-macos / security",      # per-platform caller (factory-ci self-security)
+    "Security / Security",            # case must not matter
+    "security_scan",
+    "security scan",
+    "  security / security  ",        # whitespace around segments
+    "ci / security",                  # security as the called job under another caller
+    "Security Audit",                 # a differently-named but genuine security job
+]
+NON_MATCHES = [
+    "CodeQL", "Analyze (actions)", "actionlint", "shellcheck", "blood", "rust / rust",
+    "licenses", "test (ubuntu-latest)", "scaffold-guard",
+    "insecurity",                     # contains the word, is not the scan
+    "frontend-security-docs",         # ditto
+    "test-security",                  # ditto
+    "no-security",                    # ditto, and the opposite meaning
+    "securityscan",                   # no separator: not a segment named security
+    # The name GitHub invents for a workflow run whose `uses:` ref has no such file —
+    # the exact dead-ref failure mode this rule exists to catch. It must never count.
+    ".github/workflows/security.yml",
+    "security.yml",
+    "security.yaml",
+    "", None, 7,
+]
+for n in MATCHES:
+    if fm.is_security_check(n):
+        ok(f"matches {n!r}")
+    else:
+        bad(f"matches {n!r}", "is_security_check returned False")
+for n in NON_MATCHES:
+    if not fm.is_security_check(n):
+        ok(f"does not match {n!r}")
+    else:
+        bad(f"does not match {n!r}", "is_security_check returned True")
+
+# --- 2. the three real-world cases ----------------------------------------------------
+
+
+def security_verdict(payload, override=None):
+    latest = fm.latest_check_runs(payload)
+    return fm.security_reasons(latest, SHA, override)
+
+
+def expect_pass(name, payload, override=None):
+    reasons, notes, overridden = security_verdict(payload, override)
+    if reasons:
+        bad(name, f"refused: {reasons[0][:120]}")
+    elif not overridden and not notes:
+        bad(name, "passed but said nothing about the scan")
+    else:
+        ok(name)
+
+
+def expect_refusal(name, payload, want, override=None):
+    reasons, _, overridden = security_verdict(payload, override)
+    if not reasons:
+        bad(name, f"allowed (overridden={overridden}), expected a refusal")
+    elif want not in reasons[0]:
+        bad(name, f"refused for the wrong reason; wanted {want!r}, got: {reasons[0][:160]}")
+    elif overridden:
+        bad(name, "refused but reported overridden=True")
+    else:
+        ok(name)
+
+
+# A: has the check and it is green -> the security requirement is satisfied.
+expect_pass("green security check satisfies the gate (blast 92ba0c5)", BLAST_GOOD)
+# B: no security check at all -> refused. This is the case that was broken.
+expect_refusal("no security check at all is refused (padmouse#7)", PADMOUSE,
+               "no security scan check on head commit")
+expect_refusal("dead-ref commit has no security check either (blast 5ce8a88)",
+               BLAST_DEAD_REF, "no security scan check on head commit")
+# C: the check exists and failed -> refused.
+expect_refusal("failing security check is refused",
+               pages(run("security / security", conclusion="failure"), run("blood")),
+               "no security scan check succeeded")
+expect_refusal("timed-out security check is refused",
+               pages(run("security / security", conclusion="timed_out")),
+               "no security scan check succeeded")
+# A skipped scan is the same absence wearing a green tick: rule 2 lets `skipped` through.
+expect_refusal("skipped security check is refused",
+               pages(run("security / security", conclusion="skipped"), run("blood")),
+               "no security scan check succeeded")
+expect_refusal("neutral security check is refused",
+               pages(run("security / security", conclusion="neutral")),
+               "no security scan check succeeded")
+expect_refusal("queued security check is refused",
+               pages(run("security / security", status="queued", conclusion=None)),
+               "no security scan check succeeded")
+expect_refusal("an empty check list is refused", pages(),
+               "no security scan check on head commit")
+# One green security check is enough for rule 3; rule 2 still blocks the queued sibling.
+expect_pass("one green scan satisfies rule 3 even with a queued sibling (factory-ci#8)",
+            FACTORY_CI_8)
+
+# --- 3. re-runs: the newest attempt per name wins --------------------------------------
+expect_pass("a green re-run supersedes an earlier failure",
+            pages(run("security / security", conclusion="failure", rid=100),
+                  run("security / security", conclusion="success", rid=200)))
+expect_refusal("a failing re-run supersedes an earlier success",
+               pages(run("security / security", conclusion="success", rid=100),
+                     run("security / security", conclusion="failure", rid=200)),
+               "no security scan check succeeded")
+
+# --- 4. the override: absence only, and only when explicit ------------------------------
+reasons, _, overridden = security_verdict(PADMOUSE, "repo has no code to scan, docs only")
+if reasons or not overridden:
+    bad("override allows a missing scan", f"reasons={reasons} overridden={overridden}")
+else:
+    ok("override allows a missing scan")
+
+expect_refusal("override does NOT waive a failing security check",
+               pages(run("security / security", conclusion="failure")),
+               "no security scan check succeeded",
+               override="we are in a hurry and it is probably fine")
+expect_refusal("override does NOT waive a skipped security check",
+               pages(run("security / security", conclusion="skipped")),
+               "no security scan check succeeded",
+               override="we are in a hurry and it is probably fine")
+
+# The override must be loud in the output, not a silent skip.
+banner = "\n".join(fm.override_banner(SHA, "docs-only repo, nothing to scan"))
+for want in ("SECURITY SCAN OVERRIDE", "docs-only repo, nothing to scan", SHA[:12]):
+    if want in banner:
+        ok(f"override banner says {want!r}")
+    else:
+        bad(f"override banner says {want!r}", banner)
+
+# A reason is mandatory and must be more than a keystroke.
+for args, want_err in [
+    (["merge", "r/r", "1", fm.OVERRIDE_FLAG], "needs a reason"),
+    (["merge", "r/r", "1", fm.OVERRIDE_FLAG, "x"], "needs a real reason"),
+    (["merge", "r/r", "1", f"{fm.OVERRIDE_FLAG}=  "], "needs a real reason"),
+]:
+    _, _, err = fm.parse_override(args[3:])
+    if err and want_err in err:
+        ok(f"rejects {args[3:]!r}")
+    else:
+        bad(f"rejects {args[3:]!r}", f"error was {err!r}")
+got, rest, err = fm.parse_override(["merge", "r/r", "1", fm.OVERRIDE_FLAG,
+                                    " docs-only repo, nothing to scan "])
+if err or got != "docs-only repo, nothing to scan" or rest != ["merge", "r/r", "1"]:
+    bad("accepts a real reason", f"got={got!r} rest={rest!r} err={err!r}")
+else:
+    ok("accepts a real reason")
+
+# --- 5. fail closed on anything we cannot read ------------------------------------------
+UNDETERMINED = [
+    ("response is not a list", {"check_runs": []}),
+    ("a page is not an object", ["nope"]),
+    ("a page has no check_runs key", [{"total_count": 0}]),
+    ("check_runs is not a list", [{"check_runs": "nope"}]),
+    ("a check run is not an object", [{"check_runs": ["security / security"]}]),
+    ("a check run has no name", [{"check_runs": [{"id": 1, "status": "completed"}]}]),
+    ("a check run has no status", [{"check_runs": [{"id": 1, "name": "security"}]}]),
+    ("a check run has no id", [{"check_runs": [{"name": "security", "status": "completed"}]}]),
+    ("response is null", None),
+]
+for name, payload in UNDETERMINED:
+    try:
+        fm.latest_check_runs(payload)
+    except fm.GateUndetermined:
+        ok(f"fails closed: {name}")
+    except Exception as e:  # noqa: BLE001 - any other escape is itself the bug
+        bad(f"fails closed: {name}", f"raised {type(e).__name__}: {e}")
+    else:
+        bad(f"fails closed: {name}", "returned without raising")
+
+# A gh failure must surface as GateUndetermined, so check/merge refuses rather than
+# crashing out of the gate in a way a caller might read as something other than "no".
+def fake_gh(returncode, stdout, stderr=""):
+    return lambda *a, **k: type("R", (), {"returncode": returncode, "stdout": stdout,
+                                          "stderr": stderr})()
+
+
+def expect_undetermined(name, fake, want=None):
+    orig = fm.subprocess.run
+    fm.subprocess.run = fake
+    try:
+        fm.paged("repos/x/y/commits/z/check-runs")
+    except fm.GateUndetermined as e:
+        if want and want not in str(e):
+            bad(name, f"lost the reason; wanted {want!r}, got: {e}")
+        else:
+            ok(name)
+    except Exception as e:  # noqa: BLE001 - any other escape is itself the bug
+        bad(name, f"raised {type(e).__name__}: {e}")
+    else:
+        bad(name, "returned without raising")
+    finally:
+        fm.subprocess.run = orig
+
+
+expect_undetermined("fails closed: gh failure (rate limit)",
+                    fake_gh(1, "", "API rate limit exceeded"), "rate limit")
+expect_undetermined("fails closed: unparseable JSON", fake_gh(0, "{not json"))
+
+# The whole command must refuse (exit 1) — not crash, not exit 0 — when gh fails.
+orig = fm.subprocess.run
+fm.subprocess.run = fake_gh(1, "", "API rate limit exceeded")
+try:
+    rc = fm.main(["check", "Gabriel-is/factory-ci", "8"])
+    if rc == 1:
+        ok("`check` exits 1 when the gate cannot be determined")
+    else:
+        bad("`check` exits 1 when the gate cannot be determined", f"exit {rc}")
+except Exception as e:  # noqa: BLE001
+    bad("`check` exits 1 when the gate cannot be determined",
+        f"raised {type(e).__name__}: {e}")
+finally:
+    fm.subprocess.run = orig
+
+
+# --- 6. the wiring: evaluate() and cmd_check() must actually consult rule 3 ---------------
+# The helpers above are pure, but the whole fix rests on evaluate() adding their reasons to
+# its own. Without these, deleting `reasons += sec_reasons` restores the fail-open with
+# every test still green.
+REPO = "Gabriel-is/factory-ci"
+REVIEW_OK = [{"id": 1, "user": {"login": "Gabriel-is"},
+              "body": f"{fm.MARKER}\nVerdict: PASS\nReviewed-SHA: {SHA}\n"}]
+
+
+DEFAULT = object()  # distinct from None, which is a payload a fixture may want to use
+
+
+class FakeApi:
+    def __init__(self, check_pages, comments=REVIEW_OK, pr=DEFAULT, repo_view=DEFAULT,
+                 status=DEFAULT):
+        self.check_pages, self.comments = check_pages, comments
+        self.pr = pr if pr is not DEFAULT else {
+            "state": "OPEN", "isDraft": False, "mergeable": "MERGEABLE",
+            "headRefOid": SHA, "baseRefName": "main", "title": "t",
+            "url": "https://github.com/Gabriel-is/factory-ci/pull/1"}
+        self.repo_view = repo_view if repo_view is not DEFAULT else {
+            "defaultBranchRef": {"name": "main"}}
+        self.status = status if status is not DEFAULT else {"statuses": []}
+
+    def __enter__(self):
+        self.saved = (fm.gh_json, fm.paged, fm.gh)
+        fm.gh_json = self._gh_json
+        fm.paged = self._paged
+        fm.gh = self._gh
+        return self
+
+    def __exit__(self, *_):
+        fm.gh_json, fm.paged, fm.gh = self.saved
+        return False
+
+    def _gh_json(self, *args):
+        if args[:2] == ("pr", "view"):
+            return self.pr
+        if args[:2] == ("repo", "view"):
+            return self.repo_view
+        if args[0] == "api":
+            return self.status
+        raise AssertionError(f"unexpected gh_json{args}")
+
+    def _paged(self, path):
+        if "check-runs" in path:
+            return self.check_pages
+        if "comments" in path:
+            return [self.comments]
+        raise AssertionError(f"unexpected paged({path})")
+
+    def _gh(self, *args, input=None):
+        raise AssertionError(f"cmd_check must not call gh in check mode: {args}")
+
+
+def evaluated(name, payload, want_ok, want_reason=None, override=None, **kw):
+    try:
+        with FakeApi(payload, **kw) as api:
+            ok_, _, reasons, _, _, overridden = fm.evaluate(REPO, 1, override)
+    except fm.GateUndetermined as e:
+        bad(name, f"refused as undetermined: {e}")
+        return
+    if ok_ != want_ok:
+        bad(name, f"ok={ok_}, wanted {want_ok}; reasons={[r[:90] for r in reasons]}")
+    elif want_reason and not any(want_reason in r for r in reasons):
+        bad(name, f"wanted a reason containing {want_reason!r}; got "
+                  f"{[r[:90] for r in reasons]}")
+    elif override and want_ok and not overridden:
+        bad(name, "override was not reported")
+    else:
+        ok(name)
+    _ = api
+
+
+evaluated("evaluate(): green scan + PASS review merges", BLAST_GOOD, True)
+evaluated("evaluate(): missing scan blocks even with a PASS review", PADMOUSE, False,
+          "no security scan check on head commit")
+evaluated("evaluate(): failing scan blocks even with a PASS review",
+          pages(run("security / security", conclusion="failure")), False,
+          "no security scan check succeeded")
+evaluated("evaluate(): override lets a missing scan through", PADMOUSE, True,
+          override="docs-only repo, nothing to scan")
+evaluated("evaluate(): override does not rescue a failing scan",
+          pages(run("security / security", conclusion="failure")), False,
+          "no security scan check succeeded",
+          override="docs-only repo, nothing to scan")
+
+for name, kw in [
+    ("pr view returns null", {"pr": None}),
+    ("pr view has no headRefOid", {"pr": {"state": "OPEN", "isDraft": False,
+                                          "mergeable": "MERGEABLE", "baseRefName": "main",
+                                          "title": "t", "url": "u"}}),
+    ("defaultBranchRef is null", {"repo_view": {"defaultBranchRef": None}}),
+    ("combined status is a list", {"status": []}),
+    ("a commit status has no state", {"status": {"statuses": [{"context": "x"}]}}),
+    ("comments page is not a list", {"comments": "nope"}),
+]:
+    try:
+        with FakeApi(BLAST_GOOD, **kw):
+            fm.evaluate(REPO, 1)
+    except fm.GateUndetermined:
+        ok(f"evaluate() fails closed: {name}")
+    except Exception as e:  # noqa: BLE001
+        bad(f"evaluate() fails closed: {name}", f"raised {type(e).__name__}: {e}")
+    else:
+        bad(f"evaluate() fails closed: {name}", "returned without raising")
+
+
+def captured(payload, do_merge=False, override=None, **kw):
+    import io
+    import contextlib
+    buf = io.StringIO()
+    with FakeApi(payload, **kw), contextlib.redirect_stdout(buf):
+        rc = fm.cmd_check(REPO, 1, do_merge, override)
+    return rc, buf.getvalue()
+
+
+rc, out = captured(PADMOUSE)
+if rc == 1 and "no security scan check on head commit" in out and "REFUSED" in out:
+    ok("cmd_check(): refuses a missing scan and says why")
+else:
+    bad("cmd_check(): refuses a missing scan and says why", f"rc={rc} out={out!r:.400}")
+
+rc, out = captured(BLAST_GOOD)
+if rc == 0 and "GATE OK" in out:
+    ok("cmd_check(): passes a green scan")
+else:
+    bad("cmd_check(): passes a green scan", f"rc={rc} out={out!r:.400}")
+
+rc, out = captured(PADMOUSE, override="docs-only repo, nothing to scan")
+if rc == 0 and "SECURITY SCAN OVERRIDE" in out and "SECURITY SCAN OVERRIDDEN" in out:
+    ok("cmd_check(): an override is loud in the output, never silent")
+else:
+    bad("cmd_check(): an override is loud in the output, never silent",
+        f"rc={rc} out={out!r:.400}")
+
+print("---")
+print(f"{PASS} passed, {FAIL} failed")
+sys.exit(1 if FAIL else 0)

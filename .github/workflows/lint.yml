@@ -19,6 +19,17 @@ jobs:
       - uses: actions/checkout@v4
       - run: shellcheck -S warning bin/factory-new-repo bin/test-factory-new-repo
 
+  gate-guard:
+    # bin/factory-merge decides what reaches main on every Gabriel-is repo. Its
+    # security-scan requirement failed open once (a missing check trivially satisfied
+    # "every check is green"), so the tests that pin it run on every PR. Offline: no gh,
+    # no network, no repo state.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./bin/test-factory-merge
+
   scaffold-guard:
     # bin/factory-new-repo's ref guard is the only thing standing between a typo and a
     # repo whose security scan resolves to nothing, so it gets tested on every PR.
