@@ -47,6 +47,13 @@ jobs:
 
 **Never point a public repo at a self-hosted runner**: a pull request from a fork could run its code on that machine. Public repos use hosted runners; private repos use the self-hosted Mac mini.
 
+**Where that protection actually lives — not here.** `security.yml`'s `refuse self-hosted on a public repo` step is worth having, but it cannot stop a hostile fork, and it should not be read as if it could. For a `pull_request` event GitHub takes the workflow definition from the PR's head, so a fork's PR ships its own copy of the *caller* workflow: it can set `runs-on` to whatever it likes, or simply delete the `uses:` line and never invoke this reusable workflow at all. No guard inside a called workflow can run in a job that was never arranged to call it. What that step does catch is **our own** misconfiguration — one of these repos wired to the Mini while public, or flipped from private to public later — which is the likelier mistake and a real reason to keep it.
+
+The protection against forks is repo-level, and it has to be checked at the repo, not read off a workflow file:
+
+- **No self-hosted runner is registered to any public repo.** A fork's PR cannot reach a runner that is not there, whatever its `runs-on` says. Verify, don't assume — `gh api repos/Gabriel-is/<repo>/actions/runners --jq .total_count` must be `0` for every public repo.
+- **Approval required for outside collaborators' workflow runs** (Settings → Actions → General → Fork pull request workflows), so a first-time fork PR does not start a job unprompted.
+
 See each workflow's `inputs:` block for the knobs. Every reusable-workflow job has `timeout-minutes` (default 30) and a read-only token.
 
 **Command inputs are shell.** `test-command`, `extra-command`, `e2e-command`, `pre-command`, `sync-args`, `clippy-args` and the like are run with `eval`. Only ever pass constants from your own `ci.yml`, never event data such as PR titles or branch names.
@@ -222,6 +229,28 @@ done
 ```
 
 Run the same loop to audit for stale pins at any time. `bin/test-factory-new-repo` covers the scaffolder's ref guard and runs on every PR here.
+
+### Third-party actions are SHA-pinned
+
+Every `uses:` that points outside this repo is pinned to a full 40-character commit SHA with the release in a trailing comment:
+
+```yaml
+- uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+```
+
+A tag like `@v4` is a mutable pointer. Whoever controls the action's repo can move it, and an attacker who takes over that account can too — and the thing they would reach here is not just a build. **`security.yml` is the gate's only evidence.** `bin/factory-merge` rule 3 requires a green `security / security` check before anything reaches `main`; an action running inside that job can write the job summary, the `security-report` artifact and the exit code, so a compromised `actions/checkout` could hand `factory-merge` a clean tick over a repo full of secrets. Pinning the SHA means the code that produces the verdict is the code that was reviewed.
+
+`.github/dependabot.yml` opens weekly bump PRs so the pins stay current; Dependabot uses the version comment to know what is next. Those PRs change what runs the gate, so read the diff of the action itself, not just the version number.
+
+**Not every dependency can be pinned this way, and the gaps are worth naming rather than implying they do not exist:**
+
+| dependency | how it is fixed | residual risk |
+| --- | --- | --- |
+| `gitleaks`, `osv-scanner`, `cargo-audit` | version **and** SHA-256 of the downloaded binary, checked in the `setup` step before use | none worth noting; a swapped release asset fails the checksum |
+| third-party actions | 40-char commit SHA | none, until a bump PR is merged without reading it |
+| `semgrep==1.190.0` | version pin only | **not hash-pinned.** PyPI does not allow a released filename to be reused, so `semgrep` 1.190.0's own artifact cannot be swapped underneath us. Its *transitive dependency tree* is not pinned at all: `uvx` resolves it fresh on every run, so a compromised release of any semgrep dependency would be picked up. Closing this means a `uv` lockfile with `--require-hashes` covering every transitive dependency for each runner platform, re-locked on every semgrep bump. Judged not worth it for now: semgrep is report-and-gate on code patterns, it is the least load-bearing of the three scanners, and a stale lockfile that silently fails to resolve is its own failure mode. Revisit if semgrep becomes a sole gate. |
+
+GitHub can also enforce this repo-side: Settings → Actions → General → "Require actions to be pinned to a full-length commit SHA". It is off on these repos (`gh api repos/Gabriel-is/<repo>/actions/permissions --jq .sha_pinning_required` returns `false`). Turning it on would make an unpinned `uses:` impossible to reintroduce by hand, rather than merely discouraged by this section.
 
 ## License
 

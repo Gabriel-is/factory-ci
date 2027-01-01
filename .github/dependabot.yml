@@ -1,0 +1,17 @@
+# Keeps the SHA pins in .github/workflows/ from rotting. Dependabot reads the
+# `# vX.Y.Z` comment next to each pinned SHA, so it can offer the next release as a
+# PR that updates both the SHA and the comment. Without this, pinning trades a
+# supply-chain risk for an un-patched-action risk.
+#
+# PRs land on the normal path: lint + self-security run on them, and nothing merges
+# without bin/factory-merge. An action bump is a change to what runs the gate, so it
+# gets read, not rubber-stamped.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: "ci"
