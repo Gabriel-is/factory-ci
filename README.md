@@ -120,6 +120,23 @@ stopped existing looks exactly like a nightly that keeps passing. If factory-ci 
 two months, check that `nightly-macos-security` is still enabled
 (`gh workflow list -R Gabriel-is/factory-ci`).
 
+### The full scan used to be unable to fail
+
+`fail-full` now defaults to **`true`**. It used to default to `false`, and the consequence was worse than "full scans are advisory".
+
+Full mode is the **only** mode that scans history. `gitleaks` gets `--log-opts=--all` in `full` mode; in `pr` and `push` mode it scans `$GL_BASE..$HEAD` — the range the event introduced. So a secret committed last spring and deleted the same afternoon is invisible to every PR and push scan forever: only the nightly full scan can see it. And the nightly full scan, with `fail-full: false`, had exactly one possible outcome. `should_fail` is `(gating and fail-on-critical) or (not gating and fail-full)`, and `gating` is `mode in ("pr", "push")` — so in full mode `should_fail` was `false`, findings printed a `::warning::`, and the run concluded `success`.
+
+This was not a dormant path. Every caller of `security.yml` in the account — 13 public repos and 11 private, checked one by one — was on the default, and every one of them runs the scan on a daily `schedule`. `portal`, `garden` and `trees` each show four consecutive nightly `success` results. Those green ticks were produced by a scan that could not have produced anything else.
+
+**Opting out is still possible and now has to be deliberate.** A repo that wants the old behaviour sets it:
+
+```yaml
+with:
+  fail-full: false   # and a comment saying why
+```
+
+**A full-mode failure is not the same shape as a PR failure.** There is no base commit to diff against, so full mode counts *every* critical dependency vuln and *every* semgrep ERROR, not just new ones, and `fail-on-scanner-error` (default `true`) now also fails a nightly run whose scanner could not start. That last one is the point — a clean night that was really a blind night is the failure mode this whole file keeps coming back to — but it does mean a transient outage in the gitleaks or semgrep download now shows up as a red nightly rather than a buried warning.
+
 ## The merge gate (`factory-merge`)
 
 No human reviews code. GitHub Free can't enforce branch protection on private repos, so `bin/factory-merge` is the gate. It squash-merges a PR only when:

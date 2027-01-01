@@ -38,8 +38,9 @@ jobs:
     uses: ./.github/workflows/security.yml
     with:
       runs-on: '"macos-latest"'
-      # Full scans are report-only by default. A report nobody is paged about is the thing
-      # this workflow is trying not to be, so findings fail the run and notify opens an issue.
+      # Now the default, kept explicit because this workflow's entire value rests on it: a
+      # report nobody is paged about is the thing it is trying not to be, so findings fail
+      # the run and notify opens an issue. Do not let a future default change silence it.
       fail-full: true
 
   notify:

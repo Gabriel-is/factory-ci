@@ -9,13 +9,15 @@
 #   the base branch didn't have, and any NEW semgrep ERROR finding.
 # - push: same, against the commit before the push.
 # - schedule / workflow_dispatch: full scan (all history for secrets, every
-#   lockfile, all code). Reports only, unless fail-full is true. The job summary
-#   and the `security-report` artifact (counts and locations, never secret values)
-#   are what the Aegis security role reads each morning. A scanner that could not run
-#   is reported in every mode: it blocks when fail-full and fail-on-scanner-error are
-#   both on, and warns otherwise. A silent clean scan may just be a blind one.
-# - Any other event (merge_group, pull_request_target) is treated as a full,
-#   report-only scan.
+#   lockfile, all code). FAILS on critical findings by default (fail-full), because the
+#   history-wide secret scan is the only scan that ever looks at history, and a scan that
+#   cannot fail is not a scan. The job summary and the `security-report` artifact (counts
+#   and locations, never secret values) are what the Aegis security role reads each
+#   morning. A scanner that could not run is reported in every mode: it blocks when
+#   fail-full and fail-on-scanner-error are both on, and warns otherwise. A silent clean
+#   scan may just be a blind one.
+# - Any other event (merge_group, pull_request_target) is treated as a full scan, and so
+#   is also fail-closed by default.
 # - Advisories with no CVSS score count as non-critical (osv-fail-cvss can't see
 #   them); the nightly report and Dependabot alerts still list them.
 name: security
@@ -39,9 +41,14 @@ on:
         type: boolean
         default: true
       fail-full:
-        description: Also fail scheduled/manual full scans on critical findings.
+        description: Fail scheduled/manual full scans on critical findings. Set false only with a reason.
         type: boolean
-        default: false
+        # Fail closed. Full mode is the ONLY mode that scans history (--log-opts=--all);
+        # pr/push modes scan a range. With this false, the one scan that can see a secret
+        # committed and later deleted could not report it as anything but a green tick, so
+        # every nightly run across the fleet was a pass that meant nothing. See the README,
+        # "The full scan used to be unable to fail".
+        default: true
       osv-fail-cvss:
         description: CVSS score at or above which a dependency vulnerability is critical.
         type: string
