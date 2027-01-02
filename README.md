@@ -78,6 +78,31 @@ jobs:
 - Tools are pinned binaries verified by SHA-256, downloaded into the runner's temp dir and deleted after the run, so nothing accumulates on the self-hosted Mini.
 - False positives: `.gitleaksignore` (finding fingerprint), `# nosemgrep: <rule-id>` with a reason, or `osv-scanner.toml` `[[IgnoredVulns]]` with a reason and `ignoreUntil`.
 
+### The secret scan carries one rule of our own, and proves it is alive every run
+
+**gitleaks 8.30.1's default ruleset does not detect an AWS access key ID.** Measured against the same pinned binary this workflow downloads: a file containing nothing but `AKIA` + 16 uppercase alphanumerics produces **zero** findings, and `aws_access_key_id = <same>` — the contextual form, which you would expect a keyword-driven scanner to catch — produces zero as well.
+
+A key ID alone is not a credential. It names the AWS account and the IAM user, and in practice it is committed a line away from the secret access key that *is* one. That pairing is the only reason this gap ever surfaced: in testing, the adjacent secret tripped `generic-api-key` while the key ID itself stayed invisible. Remove the neighbour and the scan goes quiet.
+
+So `security.yml` layers one rule on top of whatever each repo already has:
+
+- If the repo has a `.gitleaks.toml`, the generated config **extends from it** — its rules and its allowlists are inherited, including the base-branch copy the `setup` step swaps in for PR runs, so a PR still cannot silence its own findings. Repos with no config extend the default ruleset, exactly as before. `.gitleaksignore` is read from the repo root independently of `--config` and is untouched.
+- The rule is anchored with `\b` on both sides, so it only matches a 20-character word. `SCREAMING_SNAKE` constants cannot match it — an underscore is not in `[A-Z0-9]`.
+- `entropy = 3.0` screens out padded placeholders; real key IDs measure ~3.6–4.2.
+- A rule-scoped allowlist drops AWS's own documented example keys. No real key ID ends in `EXAMPLE`.
+
+**Measured false-positive rate: zero.** Run across eight repositories' working trees — `portal`, `goop` (the largest, 313 MB checked out), `morph`, `scrub-media`, `trees`, `garden`, `cone`, `burst` — the rule produced no findings. A plain `grep -E` for the key-ID shape across all eight found no matches at all, so the zero is a property of the corpus, not of a lucky threshold. A rule that floods every repo gets switched off, which is worse than not having it.
+
+**Only this one rule was added.** Seven other common shapes were probed against the default ruleset first, and all seven were already caught: GitHub PAT, Slack bot token, Stripe live key, Google API key, GitLab PAT, Anthropic API key, OpenAI project key. (An Anthropic key of the wrong length is *not* caught, which is a reminder that these rules are length-sensitive, not a gap to patch.) The AWS access key ID was the real hole.
+
+#### The canary
+
+A scan never seen to fail is not evidence. So every run of the secret scan, in every repo, plants a freshly generated AWS-shaped key in a directory outside the worktree and **requires the scan to find it** before its clean result is believed. The key is 16 *distinct* characters, so its entropy is exactly 4.0 and the threshold above can never make the canary flaky; it is never written into the repo, and it is deleted immediately.
+
+If the canary does not fire, the run records `gitleaks-canary-error` — a code distinct from `gitleaks-error` on purpose. `gitleaks-error` means gitleaks did not run; `gitleaks-canary-error` means it ran and came back blind, most likely because a repo's own `.gitleaks.toml` carries an allowlist broad enough to swallow the rule. Different diagnosis, different fix. Both feed the existing `fail-on-scanner-error` path, so a blind scan fails closed rather than passing quietly.
+
+The canary was itself mutation-tested: given a repo whose `.gitleaks.toml` allowlists `AKIA[A-Z0-9]+`, the step emits the error and writes `gitleaks-canary-error`. A canary never seen to fail would be no better than the scan it is checking.
+
 ### macOS coverage is nightly, not per-PR (deliberate, 2026-12-29)
 
 This repo scans itself (`self-security.yml`). It used to do that twice per PR, on Linux and on

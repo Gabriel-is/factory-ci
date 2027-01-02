@@ -160,14 +160,77 @@ jobs:
           echo "MODE=$MODE"; echo "BASE=$BASE"; echo "HEAD=$HEAD"
           { echo "AEGIS_MODE=$MODE"; echo "AEGIS_BASE=$BASE"; echo "AEGIS_GL_BASE=$GL_BASE"; echo "AEGIS_HEAD=$HEAD"; } >> "$GITHUB_ENV"
 
+      # gitleaks 8.30.1's default ruleset does not detect an AWS access key ID on its own.
+      # Measured, not assumed: a file containing nothing but `AKIA` + 16 uppercase alphanumerics
+      # produces ZERO findings, and so does `aws_access_key_id = <same>` -- the contextual form.
+      # A leaked key ID alone is not a credential, but it names the account and the IAM user, and
+      # in practice it sits next to the secret access key that IS one. That pairing is the only
+      # reason it ever got caught in testing: the adjacent secret tripped `generic-api-key` while
+      # the key ID itself stayed invisible. This step adds a rule for it, layered on top of
+      # whatever config the repo already has so no repo loses its own rules or allowlists.
       - name: gitleaks (secrets)
         run: |
           set +e -uo pipefail
+
+          # Layer, do not replace. --config overrides gitleaks' own discovery of
+          # (target)/.gitleaks.toml, so if the repo has one we extend FROM it -- its rules and
+          # its allowlists are inherited, including the base-branch copy the setup step swapped
+          # in for PR runs, so a PR still cannot silence its own findings. Repos with no config
+          # extend the default ruleset, which is what they got before. .gitleaksignore is read
+          # from the repo root independently of --config and is unaffected.
+          CFG="$AEGIS/gitleaks-config.toml"
+          { echo 'title = "factory-ci secret rules"'
+            echo
+            echo '[extend]'
+            if [ -f .gitleaks.toml ]; then
+              printf 'path = "%s"\n' "$PWD/.gitleaks.toml"
+            else
+              echo 'useDefault = true'
+            fi
+            cat <<'TOML'
+
+          [[rules]]
+          id = "aws-access-key-id"
+          description = "AWS Access Key ID"
+          regex = '''\b((?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16})\b'''
+          keywords = ["a3t", "akia", "asia", "abia", "acca"]
+          # A real key ID is random base32-ish and measures ~3.6-4.2; 3.0 is well under that and screens
+          # out padded placeholders. The \b anchors hold the match to a 20-character word, so
+          # SCREAMING_SNAKE constants cannot match: an underscore is not in [A-Z0-9].
+          entropy = 3.0
+
+            [[rules.allowlists]]
+            description = "AWS's own documented example keys; no real key ID ends in EXAMPLE"
+            regexes = ['''(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]*EXAMPLE''']
+          TOML
+          } > "$CFG"
+
+          # Canary: prove the ruleset is loaded and CAN fire, on THIS run, before trusting a
+          # clean result from it. A scan never seen to fail is not evidence, and a scan that
+          # cannot fail is the exact failure this workflow keeps finding in itself. The key is
+          # generated here and never stored: 16 DISTINCT characters, so its entropy is exactly
+          # 4.0 and the threshold above can never make the canary flaky. It lives outside the
+          # worktree, so it is never a finding in the real scan, and is removed immediately.
+          CANARY="$RUNNER_TEMP/aegis-canary"; rm -rf "$CANARY"; mkdir -p "$CANARY"
+          python3 -c "import random, string; print('AKIA' + ''.join(random.sample(string.ascii_uppercase + string.digits, 16)))" > "$CANARY/k.txt"
+          gitleaks dir --config "$CFG" --redact --no-banner --exit-code 0 \
+            --report-format json --report-path "$AEGIS/canary.json" "$CANARY" >/dev/null 2>&1
+          hits=$(python3 -c "import json, sys; print(sum(1 for f in json.load(open(sys.argv[1])) if f.get('RuleID') == 'aws-access-key-id'))" "$AEGIS/canary.json" 2>/dev/null || echo 0)
+          rm -rf "$CANARY"
+          # A distinct code from gitleaks-error on purpose: that one means gitleaks did not run,
+          # this one means it ran and came back blind. Different diagnosis, different fix.
+          if [ "$hits" -lt 1 ]; then
+            echo "::error::gitleaks canary did not fire: the ruleset loaded from $CFG cannot detect a planted AWS access key ID, so a clean result from this run means nothing. Check this repo's .gitleaks.toml for an allowlist broad enough to swallow it."
+            echo "gitleaks-canary-error" >> "$AEGIS/errors"
+          else
+            echo "gitleaks canary fired: ruleset is live."
+          fi
+
           case "$AEGIS_MODE" in
             full) OPTS="--all" ;;
             *) if [ -n "$AEGIS_GL_BASE" ]; then OPTS="$AEGIS_GL_BASE..$AEGIS_HEAD"; else OPTS="-1 $AEGIS_HEAD"; fi ;;
           esac
-          gitleaks git --log-opts="$OPTS" --redact --no-banner --exit-code 0 \
+          gitleaks git --config "$CFG" --log-opts="$OPTS" --redact --no-banner --exit-code 0 \
             --report-format json --report-path "$AEGIS/gitleaks.json" .
           rc=$?
           [ $rc -eq 0 ] || { echo "gitleaks failed to run (exit $rc)"; echo "gitleaks-error" >> "$AEGIS/errors"; }
