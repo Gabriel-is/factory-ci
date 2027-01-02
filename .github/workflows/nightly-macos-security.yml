@@ -49,6 +49,13 @@ jobs:
     # steps while the RUN concluded 'failure' and the sibling Linux job succeeded. So the
     # no-runner mode is a job-level cancel, which 'always()' does fire on. GitHub skips
     # downstream jobs when a whole RUN is cancelled; that mode would still go unreported.
+    #
+    # Keep this as '!= success' and do NOT narrow it to a list of bad conclusions. Measured
+    # 2026-12-29 and again on the nights of 12-31 and 01-01: needs.<job>.result for a
+    # reusable-workflow job whose runner never materialised is 'abandoned', not 'cancelled' --
+    # even though the check run and the jobs API both report 'cancelled'. An allowlist of
+    # ["failure","cancelled","timed_out"], the obvious alternative, would silently skip the
+    # notification in the exact mode this workflow exists for.
     if: ${{ always() && needs.security-macos.result != 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -76,8 +83,12 @@ jobs:
 
           Run: $RUN_URL
 
-          - **cancelled** with no steps almost always means GitHub's free macOS pool never
-            assigned a runner. The scan did not happen; it did not pass.
+          - **abandoned** or **cancelled**, with no steps, means GitHub's free macOS pool never
+            assigned a runner. The scan did not happen; it did not pass. A reusable-workflow
+            job whose runner never materialises reports \`abandoned\` through
+            \`needs.<job>.result\`, even though the check run and the jobs API both say
+            \`cancelled\` — which is why the guard above is \`!= 'success'\` rather than a
+            list of bad conclusions.
           - **failure** means the scan found something (secret, critical dependency vuln, or
             a semgrep ERROR), or a scanner could not run. The run's job summary and the
             'security-report' artifact have the details.
